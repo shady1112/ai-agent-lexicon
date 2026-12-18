@@ -94,6 +94,62 @@ Import dictionary data with the ETL in `scripts/etl/` (see its README).
 Grounding guardrail: when retrieval finds no evidence the agent answers
 "未收录" (not in the dictionary) without calling the LLM at all.
 
+## Hybrid retrieval (stage 2: pgvector)
+
+Descriptive queries with no exact headword ("意外发现美好事物的运气叫什么",
+"finding something valuable by chance") can recall by meaning, not just
+keywords. Retrieval order: exact headword -> lemma (ran -> run, lemma
+entry preferred over the thin inflected entry) -> hybrid recall, where
+the lexical channel (English FTS + Chinese-gloss trigram) and the vector
+channel (pgvector cosine over sense embeddings, Flyway `V5`
+`sense_embedding`, `vector(1024)` + HNSW) are fused with weighted
+Reciprocal Rank Fusion. Evidence keeps its source citation either way.
+
+Vector retrieval is **off by default** (`LEXICON_VECTOR_ENABLED=false` =
+stage-1 behaviour exactly) and degrades to lexical-only -- never an
+error -- when no embedding provider is configured or a provider call
+fails. Vector hits below a cosine floor (default 0.45 provider / 0.50
+hash demo, `LEXICON_VECTOR_MIN_SCORE`) are not evidence, so an unknown
+word still answers 未收录 without calling the LLM.
+
+Embedding provider: **Zhipu `embedding-3`** by default
+(`https://open.bigmodel.cn/api/paas/v4`, OpenAI-compatible `/embeddings`,
+`dimensions` 256/512/1024/2048, batch <= 64, ~CNY 0.5 per million tokens;
+verify in the official console). 1024 dims is the storage/accuracy
+balance and stays under pgvector's 2000-dim HNSW limit (2048 would need
+halfvec). DeepSeek's API has no embedding endpoint (chat models only,
+verified 2026-12-18), so generation and embedding are separate
+providers. A local model server works through the same adapter
+(e.g. Ollama + `bge-m3`, 1024 dims, `EMBEDDING_ALLOW_NO_KEY=true`,
+`EMBEDDING_SEND_DIMENSIONS=false`). Keys only via `EMBEDDING_API_KEY`.
+
+Offline demo without any key (hash vectors = token overlap, **not**
+semantics; they only exercise the pgvector/RRF plumbing):
+
+```bash
+python3 scripts/etl/embed_senses.py --mode hash --limit 500   # demo vectors
+LEXICON_VECTOR_ENABLED=true EMBEDDING_MODE=hash mvn spring-boot:run
+# zero-infra variant: LEXICON_DATA_MODE=seed SPRING_FLYWAY_ENABLED=false
+# with the same two variables serves hash vectors from memory
+```
+
+Real vectors, core vocabulary first (batched, resumable, idempotent by
+content hash; full runbook + measured costs in `scripts/etl/README.md`):
+
+```bash
+python3 scripts/etl/embed_senses.py --mode openai --dry-run   # estimate only
+EMBEDDING_API_KEY=... python3 scripts/etl/embed_senses.py --mode openai --core-only
+EMBEDDING_API_KEY=... python3 scripts/etl/embed_senses.py --mode openai --rebuild-index
+LEXICON_VECTOR_ENABLED=true EMBEDDING_API_KEY=... mvn spring-boot:run
+```
+
+Measured on the full ECDICT set (866,510 senses): ~12.5M embedding
+tokens (heuristic estimate, +/-30%), i.e. **~CNY 6.2** at embedding-3
+list price for the whole corpus, ~CNY 0.8 for the 66,952 core-vocabulary
+senses. Storage is the real cost: dense 1024-dim vectors extrapolate to
+~3.5 GB table + ~6.8 GB HNSW at full scale (~0.8 GB core-only), so embed
+core-first and expand if recall data justifies it.
+
 ## API examples
 
 ```bash
@@ -119,7 +175,7 @@ src/main/java/com/shady/lexicon/
   api/             REST controllers, DTOs, error handling
   application/     agent orchestration, intent routing, ports
   domain/          entry/sense model, intents
-  infrastructure/  LLM adapter, JDBC repository, tokenizer, API-key filter
+  infrastructure/  LLM + embedding adapters, JDBC repository, tokenizer, API-key filter
 src/main/resources/db/migration/   Flyway schema (PostgreSQL + pgvector)
 docs/AI-AGENT-DESIGN.md            full design document (Chinese)
 docs/adr/                          architecture decision records

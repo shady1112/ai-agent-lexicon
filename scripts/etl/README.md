@@ -26,7 +26,7 @@ If you hold an Oxford Dictionaries API licence, implement the optional
 2. **Normalize** — map each source schema to the canonical entry/sense model.
 3. **Clean** — Unicode NFC, trim, drop empty senses, dedupe by (source, headword, POS, gloss).
 4. **Enrich** — lemma/forms table, frequency rank, Chinese gloss join (ECDICT).
-5. **Embed** — batch-embed sense text (`headword + POS + definition + example`).
+5. **Embed** — batch-embed sense text (`headword (pos) definition_en definition_zh example_en`) via `embed_senses.py` (stage 2, see below).
 6. **Load** — COPY staging + batched upsert into PostgreSQL; checkpoint per batch.
 7. **Index** — exact/lemma/word-form B-trees, tsvector GIN, trigram GIN
    (Flyway `V4`); HNSW vector index after embeddings exist.
@@ -103,6 +103,86 @@ full re-run took ~50 s and changed zero row counts.
   (`ran → run`, `children → child`).
 - English definitions are sometimes truncated upstream (e.g. `run` has
   only noun senses in English); Chinese glosses are the richer field.
+
+## Sense embeddings (stage 2, pgvector hybrid retrieval)
+
+`embed_senses.py` embeds the canonical sense text
+(`headword (pos) definition_en definition_zh example_en`) into
+`sense_embedding` (Flyway `V5`, `vector(1024)` + HNSW cosine index).
+Standard library only; database access via the `psql` CLI (PG* env vars
+or `--database-url`). Every run records an `embedding_job` row and
+checkpoints per batch.
+
+```bash
+# 0. schema first (Flyway V5 on app boot, or psql the V*.sql files in order)
+# 1. offline demo vectors (hash = token overlap, NOT semantics)
+python3 scripts/etl/embed_senses.py --mode hash --limit 500
+# 2. estimate the real pass (scan only, no writes, no API calls)
+python3 scripts/etl/embed_senses.py --mode openai --dry-run
+python3 scripts/etl/embed_senses.py --mode openai --dry-run --core-only
+# 3. real embeddings: core vocabulary first, then the full corpus.
+#    --rebuild-index drops HNSW during the bulk pass and rebuilds after
+#    (incremental HNSW inserts are the slow path at 866k rows).
+EMBEDDING_API_KEY=... python3 scripts/etl/embed_senses.py --mode openai --core-only
+EMBEDDING_API_KEY=... python3 scripts/etl/embed_senses.py --mode openai --rebuild-index
+# local model server instead of a provider API (e.g. Ollama + bge-m3):
+python3 scripts/etl/embed_senses.py --mode openai --allow-no-key \
+    --no-dimensions-param --base-url http://localhost:11434/v1 --model bge-m3
+```
+
+Semantics: batched by sense-id cursor (default 2,000/DB batch, 32 texts
+per API request, under Zhipu's 64 limit), COPY-staging upsert per batch,
+429/5xx retry with backoff. **Idempotent/resumable**: senses whose stored
+`content_hash` matches the current text for the same model are skipped,
+so re-running after an interruption or a dictionary re-import only embeds
+what is missing or changed (`--force` overrides). Vectors are keyed by
+model name, so a model upgrade is a new row set, not an overwrite; the
+app queries exactly one model (`EMBEDDING_MODEL`). Keys come from
+`EMBEDDING_API_KEY` only, never argv, never committed. Bulk vectors are
+never committed to git and never loaded through Flyway.
+
+### Provider check (2026-12-18)
+
+- **Zhipu `embedding-3`**: OpenAI-compatible `POST /embeddings` at
+  `https://open.bigmodel.cn/api/paas/v4`; `dimensions` parameter
+  256/512/1024/2048 (default 2048), batch <= 64 texts, list price
+  ~CNY 0.5 per million tokens. Verify model/price in the official
+  console before a production run.
+- **DeepSeek**: no embedding endpoint -- the official API docs list chat
+  models only (`deepseek-flash`, `deepseek-v4-pro`). Generation and
+  embedding are therefore separate providers in this project.
+- **Dimension 1024** (not the 2048 default): pgvector HNSW supports at
+  most 2000 dims for `vector`, and 1024 matches local `bge-m3`, keeping
+  provider/local interchangeable. Changing dimension later is a migration
+  (`ALTER TABLE ... TYPE vector(N)`) + full re-embed; see V5 comments.
+
+### Measured cost/storage (full ECDICT, local PostgreSQL 16 + pgvector)
+
+Dry-run scan of all 866,572 senses (866,510 ECDICT + 62 seed), token
+heuristic EN words x1.3 + CJK chars x0.7 (expect +/-30%; provider usage
+is authoritative):
+
+| Scope | Senses | Est. tokens | Est. cost @ CNY 0.5/M |
+|---|---|---|---|
+| Core vocabulary (`--core-only`, frequency-ranked) | 66,952 | ~1.60M | ~CNY 0.8 |
+| Full corpus | 866,572 | ~12.46M | ~CNY 6.2 |
+
+API cost is trivial; the constraints are request count (~27k requests at
+32/request -- wall time depends on provider rate limits) and storage.
+Measured with 10,000 stored vectors: HNSW index 78 MB (~7.8 KB/vector);
+dense provider vectors extrapolate to ~3.5 GB table + ~6.8 GB HNSW at
+full scale, ~0.8 GB core-only. Hash demo vectors are sparse, so their
+table compresses far smaller, but HNSW size is the same. Embed
+core-first; expand only if recall evaluation justifies the disk.
+
+Hash-mode limits (measured): sparse near-orthogonal vectors give poor
+HNSW approximate recall (exact scan ranked the true neighbour first at
+cosine 0.565 while HNSW missed it at ef_search=200 on 10k rows) and
+spurious cosines up to ~0.33 for unknown words. Hash mode therefore
+proves plumbing (storage, fusion, degradation, CI fixtures) only; it is
+never semantic search, and the app applies a higher score floor to it.
+CI's `etl` job embeds all seed+sample senses in hash mode twice (second
+run must skip all) and asserts an exact-scan nearest neighbour.
 
 ## Seed set
 

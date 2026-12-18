@@ -570,6 +570,7 @@ curl localhost:8080/actuator/health
 | ADR-005 | 规则路由优先 + LLM 兜底 | 全 LLM Agent 自主规划 | 成本、延迟、可控性优先；复杂问题才上 ReAct |
 | ADR-006 | OpenAI 兼容协议适配 LLM | 绑定单一厂商 SDK | 可切换厂商/私有化，防锁定与涨价风险 |
 | ADR-007 | 义项为检索与向量化单位 | 词条为单位 | 多义词召回精度；代价是数据量与组装逻辑更复杂 |
+| ADR-008 | Embedding 供应商与 1024 维（阶段 2） | DeepSeek 向量化（无此 API）/2048 维 | 智谱 embedding-3 或本地 bge-m3；HNSW 2000 维上限与存储成本决定 1024 |
 
 ---
 
@@ -648,3 +649,14 @@ curl localhost:8080/actuator/health
 - **实测结果**（本地 PostgreSQL 16 + pgvector，真实全量导入，非脚本模拟）：规范化 27 秒（274 MB JSONL）→ 生成 staging 22 秒（约 115 MB TSV）→ 入库约 2–3 分钟（中途因临时盘写满中断，靠 checkpoint 从第 3 批续传成功，顺带实证续传路径）；落库 770,611 词条、866,510 义项（英文释义 198,155 / 中文释义 818,544 / 领域义项 438,155）、59,810 词形，库体积约 747 MB（含索引与 62 条种子）；全量幂等重跑约 50 秒、行数零变化。
 - **检索抽查（真实查询）**：精确查词 run/bank/light/set 多义词性义项齐全；词形 ran→run、children→child、running→run、better→good；生造词 flibbertyzx 无命中（走未收录护栏，不调 LLM）；英文 FTS `unexpected fortunate discovery` 命中 serendipity/serendipitous；中文子串「偶然发现」经 trigram 索引命中。EXPLAIN 实测：精确查词/词形走索引约 0.05–0.2 ms，FTS 约 5 ms，中文 trigram 约 1 ms。
 - **验证边界**：本机无 Java/Maven/Docker，Java 侧靠 CI（新增 `etl` job：pgvector 服务容器 + 迁移 + 50 条样例双跑导入 + 计数/词形/FTS/未收录断言）；全量导入在本机临时 PostgreSQL 实测，生产环境（docker compose 的 pgvector 镜像）命令相同。已知数据质量遗留：上游英文释义偶有截断（如 run 只有名词义项）、领域义项占比高，后续检索排序应按词频/来源加权（阶段 2 混合检索处理）。
+
+## 22. 阶段 2 落地记录：向量混合检索（pgvector，2026-12-18）
+
+- **供应商核实（官方文档为准）**：智谱提供 `embedding-3`（OpenAI 兼容 `POST /embeddings`，`https://open.bigmodel.cn/api/paas/v4`，`dimensions` 可选 256/512/1024/2048 默认 2048，单批 ≤64 条，刊例价约 ¥0.5/百万 tokens，以官方控制台为准）；**DeepSeek 无 embedding API**（官方文档仅 chat 模型 deepseek-flash/deepseek-v4-pro），生成与向量化拆为两个供应商。本地模型（Ollama + bge-m3，1024 维）走同一 OpenAI 兼容适配器，零 API 成本。
+- **可插拔适配器与降级**：`EmbeddingPort` 三实现——供应商适配器（429/5xx 退避重试、响应维度校验、密钥只走 `EMBEDDING_API_KEY`）、哈希演示客户端（词袋特征哈希，**明确非语义**：同义词无共享词得分 ~0，仅证明管线）、Disabled（关闭/无 key 时降级纯词法，不报错）。`LEXICON_VECTOR_ENABLED` 默认关，关时行为与阶段 1 完全一致；`EMBEDDING_MODE=auto` 无 key 降级词法，绝不静默以哈希冒充语义。向量调用运行时失败同样降级词法并记日志，不拖垮对话。
+- **存储（Flyway V5，无数据）**：独立 `sense_embedding(sense_id, model, dimension, embedding vector(1024), content_hash)` + HNSW 余弦索引 + `embedding_job` 批处理台账。选 1024 维：pgvector HNSW 对 `vector` 上限 2000 维（2048 需 halfvec），且与 bge-m3 一致可互换；维度变更 = 迁移改列类型 + 全量重嵌（V5 注释含步骤），应用侧维度/模型不匹配时返回空向量通道而非 SQL 错误。V1 的 `dictionary_sense.embedding vector(1536)` 保留兼容、不再读写。单部署单活跃模型是支持形态（多模型长期并存应改每模型部分 HNSW 索引）。
+- **混合召回**：精确→词形优先（顺手修 lemma 优先：直查接口 ran/children 不再返回自身薄义项，改返回 run/child 富义项；JDBC 精确查词只匹配 headword，不再以 lemma 列误配 ran/running，多来源同词条取义项最富者）；无精确命中时词法通道（英文 FTS ts_rank + 中文释义 trigram 子串）与向量通道（pgvector 余弦，`hnsw.ef_search` 可配默认 100）并行召回，加权 RRF（k=60，权重可配）融合重排；证据保留来源引用。向量命中设余弦地板（供应商默认 0.45、哈希 0.50，`LEXICON_VECTOR_MIN_SCORE` 可配）：地板以下不算证据，未知词仍走「未收录」且不调用 LLM——最近邻对任何查询都存在，地板是护栏的一部分，上线前须以评测集校准。查询向量化前剥离「是什么意思」等问句套话。
+- **全量向量化脚本** `scripts/etl/embed_senses.py`（标准库 + psql，与阶段 1 同风格）：sense-id 游标分批（默认 2000/批、API 32 条/请求）、COPY staging UPSERT、content_hash 跳过实现幂等/断点续传（中断或词典重导入后只嵌缺失/变更义项）、`--core-only` 核心词表优先、`--rebuild-index` 批量期摘 HNSW 后重建、`--dry-run` 只扫描估算不写库不调 API、哈希模式与 Java 侧同规格（跨语言夹具测试锁定）。向量数据绝不入 Git、绝不进 Flyway。
+- **成本实测估算**（本地全量库 dry-run 扫描 866,572 义项，token 启发式英文词×1.3+中文字符×0.7，±30%）：全量约 12.46M tokens，embedding-3 刊例价约 **¥6.2**；核心词表 66,952 义项约 1.60M tokens、约 **¥0.8**。真约束是请求数（32/请求约 2.7 万次，耗时取决于供应商限流）与存储：实测 1 万条向量 HNSW 索引 78MB，稠密向量外推全量约 3.5GB 表 + 6.8GB 索引、核心词表约 0.8GB——故核心优先、按召回评测扩量。
+- **本地验证（真实 PG，非模拟）**：临时 PostgreSQL 16 + pgvector 全量库应用 V5；dry-run 全量/核心估算如上；哈希向量写入 1 万条（COPY 路径后 2000 条强制重嵌 6.4 秒、8000 条新增+索引重建 19.6 秒）、重跑全部跳过（幂等）；精确扫描「意外发现美好事物」最近邻为 seed serendipity（余弦 0.565），HNSW 索引扫描走 `idx_sense_embedding_hnsw` 约 8ms。**重要边界**：稀疏哈希向量上 HNSW 近似召回差（ef_search=200 仍漏检精确第一名）、生造词伪余弦可达约 0.33，再次证明哈希仅演示管线；CI `etl` job 因此以精确扫描断言向量正确性（种子+样例 184 义项双跑、第二跑零嵌入、最近邻 serendipity >0.5），不测 ANN 召回。Java 侧无本地 JDK/Maven，靠 CI `build` job 单测（RRF 融合、分数地板、降级、开关、哈希夹具、适配器解析、lemma 优先）。真实供应商 embedding 调用本阶段未执行（无必要消耗额度；适配器以解析/配置单测 + 脚本同协议路径覆盖，首次真实跑批前先 `--dry-run` 再 `--core-only` 小步验证）。
+- **遗留**：真实 embedding-3 向量尚未生成（需 yi 的智谱 key 注入环境后跑 `--core-only` 起步）；分数地板/RRF 权重待评测集校准（描述性查询 recall@k、未知词误报率、HNSW recall@k 对精确扫描）；全量向量存储约 10GB 级，扩量前确认磁盘；阶段 3 SSE 未做（按计划顺序）。

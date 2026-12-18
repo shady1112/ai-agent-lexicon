@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shady.lexicon.application.DictionaryRepository;
 import com.shady.lexicon.domain.DictionaryEntry;
+import com.shady.lexicon.infrastructure.embedding.HashEmbeddingClient;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -26,25 +27,50 @@ import java.util.Optional;
  * LEXICON_DATA_MODE=seed and SPRING_FLYWAY_ENABLED=false to demo the full
  * routing/retrieval/generation flow without PostgreSQL or Docker.
  * Production uses JdbcDictionaryRepository with ECDICT/Wiktextract imports.
+ *
+ * Vector search (stage 2): when constructed with a HashEmbeddingClient,
+ * sense vectors are precomputed in memory (62 entries, trivial) so the
+ * hybrid path demos offline with LEXICON_VECTOR_ENABLED=true and
+ * EMBEDDING_MODE=hash. Hash vectors are token overlap, not semantics.
+ * With a provider embedding model there are no stored seed vectors, so
+ * vectorSearch returns empty and retrieval stays lexical.
  */
 public class InMemorySeedDictionaryRepository implements DictionaryRepository {
 
     private final Map<String, DictionaryEntry> byHeadword = new LinkedHashMap<>();
     private final Map<String, String> formToLemma = new LinkedHashMap<>();
+    private final Map<String, List<float[]>> senseVectors = new LinkedHashMap<>();
+    private final HashEmbeddingClient hashEmbedder; // nullable
 
     public InMemorySeedDictionaryRepository() {
-        this(loadSeed());
+        this(loadSeed(), null);
+    }
+
+    public InMemorySeedDictionaryRepository(HashEmbeddingClient hashEmbedder) {
+        this(loadSeed(), hashEmbedder);
     }
 
     InMemorySeedDictionaryRepository(List<DictionaryEntry> entries) {
+        this.hashEmbedder = null;
         for (DictionaryEntry e : entries) {
             byHeadword.put(e.headword().toLowerCase(Locale.ROOT), e);
         }
     }
 
-    private InMemorySeedDictionaryRepository(SeedData data) {
+    private InMemorySeedDictionaryRepository(SeedData data, HashEmbeddingClient hashEmbedder) {
+        this.hashEmbedder = hashEmbedder;
         for (DictionaryEntry e : data.entries()) {
-            byHeadword.put(e.headword().toLowerCase(Locale.ROOT), e);
+            String key = e.headword().toLowerCase(Locale.ROOT);
+            byHeadword.put(key, e);
+            if (hashEmbedder != null) {
+                List<float[]> vectors = new ArrayList<>();
+                for (DictionaryEntry.Sense sense : e.senses()) {
+                    vectors.add(hashEmbedder.embed(HashEmbeddingClient.senseText(
+                            e.headword(), sense.partOfSpeech(), sense.definitionEn(),
+                            sense.definitionZh(), sense.exampleEn())));
+                }
+                senseVectors.put(key, vectors);
+            }
         }
         formToLemma.putAll(data.forms());
     }
@@ -155,8 +181,33 @@ public class InMemorySeedDictionaryRepository implements DictionaryRepository {
     }
 
     @Override
-    public List<DictionaryEntry> vectorSearch(float[] queryEmbedding, int limit) {
-        return List.of(); // embeddings are a production (pgvector) concern
+    public List<ScoredEntry> vectorSearch(float[] queryEmbedding, String model, int limit) {
+        if (hashEmbedder == null || queryEmbedding == null
+                || !HashEmbeddingClient.MODEL_NAME.equals(model)
+                || queryEmbedding.length != hashEmbedder.dimension()) {
+            return List.of();
+        }
+        List<ScoredEntry> scored = new ArrayList<>();
+        for (Map.Entry<String, List<float[]>> e : senseVectors.entrySet()) {
+            double best = -1;
+            for (float[] vector : e.getValue()) {
+                best = Math.max(best, cosine(queryEmbedding, vector));
+            }
+            scored.add(new ScoredEntry(byHeadword.get(e.getKey()), best));
+        }
+        scored.sort(Comparator.comparingDouble(ScoredEntry::score).reversed());
+        return scored.stream().limit(Math.max(1, limit)).toList();
+    }
+
+    private static double cosine(float[] a, float[] b) {
+        double dot = 0, normA = 0, normB = 0;
+        for (int i = 0; i < a.length; i++) {
+            dot += (double) a[i] * b[i];
+            normA += (double) a[i] * a[i];
+            normB += (double) b[i] * b[i];
+        }
+        if (normA == 0 || normB == 0) return 0;
+        return dot / (Math.sqrt(normA) * Math.sqrt(normB));
     }
 
     int size() {

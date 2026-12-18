@@ -46,11 +46,18 @@ public class AgentController {
                 reply.model(), reply.evidence());
     }
 
-    /** Direct dictionary lookup (no LLM): fast path for exact headwords. */
+    /**
+     * Direct dictionary lookup (no LLM): fast path for exact headwords.
+     * Lemma-priority (stage 2): an inflected form with its own thin entry
+     * (ran, children) resolves to the lemma's rich entry first; the exact
+     * entry is the fallback when the lemma has no entry.
+     */
     @GetMapping("/words/{word}")
     public DictionaryEntry lookup(@PathVariable String word) {
-        return repository.findByHeadword(word)
-                .or(() -> repository.resolveLemma(word).flatMap(repository::findByHeadword))
+        return repository.resolveLemma(word)
+                .filter(lemma -> !lemma.equalsIgnoreCase(word))
+                .flatMap(repository::findByHeadword)
+                .or(() -> repository.findByHeadword(word))
                 .orElseThrow(() -> new ResponseStatusException(
                         HttpStatus.NOT_FOUND, "word not found: " + word));
     }
@@ -58,11 +65,15 @@ public class AgentController {
     public record SearchRequest(@NotBlank @Size(max = 200) String query, Integer limit) {
     }
 
-    /** Keyword search over definitions/examples (hybrid vector search in prod). */
+    /**
+     * Descriptive search over definitions/examples: lexical (FTS/trigram)
+     * plus vector recall fused with RRF when vector retrieval is enabled;
+     * pure lexical otherwise (stage-1 behaviour).
+     */
     @PostMapping("/words/search")
     public List<DictionaryEntry> search(@Valid @RequestBody SearchRequest request) {
         int limit = request.limit() == null ? 10
                 : Math.max(1, Math.min(request.limit(), 50));
-        return repository.keywordSearch(request.query(), limit);
+        return agent.hybridSearch(request.query(), limit);
     }
 }

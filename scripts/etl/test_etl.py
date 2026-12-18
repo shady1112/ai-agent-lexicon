@@ -15,6 +15,7 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import ecdict_import as ec  # noqa: E402
 import load_jsonl as lj  # noqa: E402
+import embed_senses as es  # noqa: E402
 
 
 def row(**kw):
@@ -141,6 +142,59 @@ class LoaderTest(unittest.TestCase):
                              resume_from_batch=0, dry_run=True, stats=stats)
             self.assertFalse(out_dir.exists())
             self.assertEqual(stats["records"], 1)
+
+
+class EmbedSensesTest(unittest.TestCase):
+    """Stage 2: hashing-vector spec (shared with Java), sense text, API parsing."""
+
+    def test_sense_text_canonical(self):
+        self.assertEqual(
+            es.sense_text("run", "verb", "to move fast", "跑", "She runs."),
+            "run (verb) to move fast 跑 She runs.")
+        self.assertEqual(es.sense_text("apple", "noun", None, "苹果", None),
+                         "apple (noun) 苹果")
+
+    def test_hash_embed_deterministic_unit_norm(self):
+        v1 = es.hash_embed("serendipity luck chance")
+        v2 = es.hash_embed("serendipity luck chance")
+        self.assertEqual(v1, v2)
+        self.assertEqual(len(v1), 1024)
+        self.assertAlmostEqual(sum(x * x for x in v1), 1.0, places=6)
+        # Cross-language fixture: HashEmbeddingClientTest asserts the same
+        # buckets/values, so Python-stored and Java-query vectors align.
+        nonzero = {i: round(x, 6) for i, x in enumerate(v1) if x}
+        self.assertEqual(nonzero, {705: 0.57735, 880: -0.57735, 909: 0.57735})
+
+    def test_hash_embed_overlap_not_semantics(self):
+        def cos(a, b):
+            return sum(x * y for x, y in zip(a, b))
+        sense = es.hash_embed("serendipity (noun) finding something valuable by chance")
+        self.assertGreater(cos(es.hash_embed("finding valuable chance"), sense), 0.3)
+        # Synonyms without shared tokens score ~0: demo vectors, not semantics.
+        self.assertAlmostEqual(cos(es.hash_embed("unexpected fortunate discovery"),
+                                   sense), 0.0, places=6)
+        self.assertEqual(es.hash_embed(""), [0.0] * 1024)
+        self.assertGreater(cos(es.hash_embed("意外发现"), es.hash_embed("意外发现美好事物")), 0.3)
+
+    def test_content_hash_stable(self):
+        self.assertEqual(es.content_hash("run (verb) 跑"),
+                         es.content_hash("run (verb) 跑"))
+        self.assertEqual(len(es.content_hash("x")), 64)
+
+    def test_estimate_tokens_order_of_magnitude(self):
+        self.assertEqual(es.estimate_tokens(""), 0)
+        self.assertGreater(es.estimate_tokens("the luck of finding something"), 3)
+        self.assertGreater(es.estimate_tokens("意外发现美好事物的运气"), 3)
+
+    def test_parse_embedding_response_orders_and_validates(self):
+        payload = {"data": [{"index": 1, "embedding": [0.0, 1.0]},
+                            {"index": 0, "embedding": [1.0, 0.0]}]}
+        self.assertEqual(es.parse_embedding_response(payload, 2, 2),
+                         [[1.0, 0.0], [0.0, 1.0]])
+        with self.assertRaises(ValueError):
+            es.parse_embedding_response(payload, 3, 2)
+        with self.assertRaises(ValueError):
+            es.parse_embedding_response(payload, 2, 1024)
 
 
 if __name__ == "__main__":

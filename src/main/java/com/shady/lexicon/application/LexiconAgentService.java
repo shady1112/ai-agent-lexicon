@@ -2,7 +2,11 @@ package com.shady.lexicon.application;
 
 import com.shady.lexicon.domain.DictionaryEntry;
 import com.shady.lexicon.domain.Intent;
+import com.shady.lexicon.infrastructure.embedding.DisabledEmbeddingClient;
 import com.shady.lexicon.infrastructure.text.EnglishTokenizer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -12,7 +16,11 @@ import java.util.Optional;
 /**
  * Agent orchestration (plan -> retrieve -> ground -> generate):
  * 1. Route intent. 2. Extract candidate headwords (tokenize + lemmatize).
- * 3. Retrieve dictionary evidence (exact -> lemma -> keyword; vector in prod).
+ * 3. Retrieve dictionary evidence: exact -> lemma first (a known headword
+ *    needs no fuzzy help); otherwise hybrid recall -- lexical (FTS/trigram)
+ *    plus, when enabled, pgvector semantic recall -- fused with RRF
+ *    (stage 2). Vector hits below the cosine floor are not evidence, and
+ *    any embedding/vector failure degrades to lexical-only.
  * 4. Generate an answer grounded ONLY in retrieved evidence, with citations.
  * When no LLM is configured, returns a structured evidence summary instead of
  * hallucinating — the service stays useful and testable offline.
@@ -20,17 +28,37 @@ import java.util.Optional;
 @Service
 public class LexiconAgentService {
 
+    private static final Logger log = LoggerFactory.getLogger(LexiconAgentService.class);
+
+    /** Question boilerplate stripped before embedding the query text. */
+    private static final List<String> QUERY_STOP_PHRASES = List.of(
+            "是什么意思", "什么意思", "请解释一下", "请解释", "解释一下",
+            "what does", "what is the meaning of", "meaning of", "please explain", "explain");
+
     private final IntentRouter router;
     private final EnglishTokenizer tokenizer;
     private final DictionaryRepository repository;
     private final LlmPort llm;
+    private final EmbeddingPort embedding;
+    private final RetrievalSettings retrievalSettings;
 
+    /** Stage-1 wiring: lexical retrieval only. */
     public LexiconAgentService(IntentRouter router, EnglishTokenizer tokenizer,
                                DictionaryRepository repository, LlmPort llm) {
+        this(router, tokenizer, repository, llm,
+                new DisabledEmbeddingClient(1024), RetrievalSettings.lexicalOnly());
+    }
+
+    @Autowired
+    public LexiconAgentService(IntentRouter router, EnglishTokenizer tokenizer,
+                               DictionaryRepository repository, LlmPort llm,
+                               EmbeddingPort embedding, RetrievalSettings retrievalSettings) {
         this.router = router;
         this.tokenizer = tokenizer;
         this.repository = repository;
         this.llm = llm;
+        this.embedding = embedding;
+        this.retrievalSettings = retrievalSettings;
     }
 
     public record AgentReply(Intent intent, String answer,
@@ -85,9 +113,66 @@ public class LexiconAgentService {
             if (found.size() >= 3) break;
         }
         if (found.isEmpty()) {
-            found.addAll(repository.keywordSearch(message, 5));
+            found.addAll(hybridSearch(message, retrievalSettings.topK()));
         }
         return new Retrieval(found, formNotes);
+    }
+
+    /**
+     * Hybrid recall for descriptive queries with no exact headword:
+     * lexical channel always runs; vector channel runs only when enabled
+     * and configured, and its hits must clear the cosine floor. Fusion is
+     * weighted RRF. Any embedding/vector failure degrades to lexical-only
+     * (logged, never propagated) -- retrieval must not take chat down.
+     * Also backs POST /api/v1/words/search.
+     */
+    public List<DictionaryEntry> hybridSearch(String query, int limit) {
+        int topK = Math.max(1, Math.min(limit, 20));
+        if (!retrievalSettings.vectorEnabled() || !embedding.isAvailable()) {
+            // Stage-1 behaviour, byte for byte: keyword search only.
+            return repository.keywordSearch(query, topK);
+        }
+        int candidates = retrievalSettings.candidateK();
+        List<DictionaryEntry> lexical = repository.keywordSearch(query, candidates);
+        List<DictionaryEntry> vector = vectorChannel(query, candidates);
+        if (vector.isEmpty()) {
+            return lexical.stream().limit(topK).toList();
+        }
+        if (lexical.isEmpty()) {
+            return vector.stream().limit(topK).toList();
+        }
+        return RankFusion.fuse(List.of(
+                new RankFusion.WeightedList(lexical, retrievalSettings.keywordWeight()),
+                new RankFusion.WeightedList(vector, retrievalSettings.vectorWeight())),
+                retrievalSettings.rrfK(), topK);
+    }
+
+    private List<DictionaryEntry> vectorChannel(String query, int candidates) {
+        try {
+            Optional<float[]> queryVector = embedding.embedQuery(cleanQuery(query));
+            if (queryVector.isEmpty()) {
+                return List.of();
+            }
+            return repository.vectorSearch(queryVector.get(), embedding.modelName(), candidates)
+                    .stream()
+                    .filter(hit -> hit.score() >= retrievalSettings.minVectorScore())
+                    .map(DictionaryRepository.ScoredEntry::entry)
+                    .toList();
+        } catch (RuntimeException e) {
+            log.warn("Vector retrieval failed (model={}); degrading to lexical-only: {}",
+                    embedding.modelName(), e.getMessage());
+            return List.of();
+        }
+    }
+
+    /** Strip question boilerplate so it does not dominate the query vector. */
+    static String cleanQuery(String query) {
+        String cleaned = query == null ? "" : query;
+        for (String phrase : QUERY_STOP_PHRASES) {
+            cleaned = cleaned.replace(phrase, " ");
+        }
+        cleaned = cleaned.replaceAll("[?？。!！]+", " ").replaceAll("\\s+", " ").trim();
+        return cleaned.isBlank() ? query : cleaned;
     }
 
     private String systemPrompt() {

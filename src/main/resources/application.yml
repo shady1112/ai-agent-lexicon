@@ -52,13 +52,40 @@ lexicon:
     max-tokens: ${LLM_MAX_TOKENS:2048}
     timeout-seconds: ${LLM_TIMEOUT_SECONDS:60}
     max-retries: ${LLM_MAX_RETRIES:2}
+  # Stage 2 hybrid retrieval. Vector channel is OFF by default: behaviour
+  # is then exactly stage 1 (exact -> lemma -> keyword). Enable with
+  # LEXICON_VECTOR_ENABLED=true plus an embedding provider below, after
+  # building vectors with scripts/etl/embed_senses.py.
+  vector:
+    enabled: ${LEXICON_VECTOR_ENABLED:false}
+    # Cosine floor for vector hits; -1 = model default (0.45 provider,
+    # 0.50 hash demo). Calibrate per model on an eval set.
+    min-score: ${LEXICON_VECTOR_MIN_SCORE:-1}
+    ef-search: ${LEXICON_VECTOR_EF_SEARCH:100}
   embedding:
-    model: ${EMBEDDING_MODEL:}
-    dimension: 1536
+    # auto = provider when EMBEDDING_API_KEY set, else lexical-only;
+    # hash = offline demo vectors (token overlap, NOT semantics);
+    # openai = force provider; disabled = never embed.
+    # Default provider: Zhipu embedding-3 (DeepSeek has no embedding API).
+    # Local model server example: EMBEDDING_BASE_URL=http://localhost:11434/v1
+    # EMBEDDING_MODEL=bge-m3 EMBEDDING_ALLOW_NO_KEY=true
+    # EMBEDDING_SEND_DIMENSIONS=false
+    mode: ${EMBEDDING_MODE:auto}
+    base-url: ${EMBEDDING_BASE_URL:https://open.bigmodel.cn/api/paas/v4}
+    api-key: ${EMBEDDING_API_KEY:}
+    model: ${EMBEDDING_MODEL:embedding-3}
+    # Must match the sense_embedding column (Flyway V5: vector(1024)).
+    dimension: ${EMBEDDING_DIMENSION:1024}
+    send-dimensions: ${EMBEDDING_SEND_DIMENSIONS:true}
+    allow-no-key: ${EMBEDDING_ALLOW_NO_KEY:false}
+    timeout-seconds: ${EMBEDDING_TIMEOUT_SECONDS:30}
+    max-retries: ${EMBEDDING_MAX_RETRIES:2}
   retrieval:
-    top-k: 8
-    vector-weight: 0.6
-    keyword-weight: 0.4
+    top-k: ${LEXICON_RETRIEVAL_TOP_K:5}
+    # Weighted RRF channel weights (rank fusion, k=60).
+    vector-weight: ${LEXICON_VECTOR_WEIGHT:1.0}
+    keyword-weight: ${LEXICON_KEYWORD_WEIGHT:1.0}
+    rrf-k: ${LEXICON_RRF_K:60}
   opensearch:
     url: ${OPENSEARCH_URL:http://localhost:9200}
     index: lexicon-senses

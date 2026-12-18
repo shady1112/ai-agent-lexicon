@@ -99,3 +99,62 @@ jobs:
             --words run,bank,serendipity,child --forms ran,children \
             --unknown flibbertyzx > /dev/null
           echo "spot check OK"
+
+      # Stage 2: hash-demo vectors for every seed+sample sense, twice
+      # (second run must skip all by content_hash), then an exact-scan
+      # nearest-neighbour assertion. Exact scan on purpose: sparse hash
+      # vectors have poor HNSW approximate recall (measured locally), so
+      # the assertion checks vector correctness, not ANN recall. Provider
+      # (dense) vectors are the production path; see docs/AI-AGENT-DESIGN.md.
+      - name: Embed sample senses (hash demo, twice; second run no-op)
+        run: |
+          python3 scripts/etl/embed_senses.py --mode hash --batch-size 500
+          python3 scripts/etl/embed_senses.py --mode hash --batch-size 500
+          psql -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            senses int; vectors int; rerun_done int;
+          BEGIN
+            SELECT count(*) INTO senses FROM dictionary_sense;
+            SELECT count(*) INTO vectors FROM sense_embedding WHERE model = 'hash-demo-v1';
+            IF vectors <> senses THEN
+              RAISE EXCEPTION 'hash vectors = %, want all % senses', vectors, senses;
+            END IF;
+            SELECT rows_done INTO rerun_done FROM embedding_job
+              WHERE model = 'hash-demo-v1' AND status = 'done'
+              ORDER BY id DESC LIMIT 1;
+            IF rerun_done <> 0 THEN
+              RAISE EXCEPTION 'idempotent re-run embedded % rows, want 0', rerun_done;
+            END IF;
+          END $$;
+          SQL
+      - name: Vector nearest-neighbour assertion (exact scan)
+        run: |
+          python3 - <<'PYEOF'
+          import sys
+          sys.path.insert(0, 'scripts/etl')
+          import embed_senses as es
+          vec = '[' + ','.join(f'{x:.6g}' for x in es.hash_embed('意外发现美好事物')) + ']'
+          sql = f"""
+          SET enable_indexscan = off;
+          DO $$
+          DECLARE top_headword text; top_score double precision;
+          BEGIN
+            SELECT e.headword, 1 - (se.embedding <=> '{vec}'::vector)
+              INTO top_headword, top_score
+            FROM sense_embedding se
+            JOIN dictionary_sense s ON s.id = se.sense_id
+            JOIN dictionary_entry e ON e.id = s.entry_id
+            WHERE se.model = 'hash-demo-v1'
+            ORDER BY se.embedding <=> '{vec}'::vector
+            LIMIT 1;
+            IF top_headword <> 'serendipity' OR top_score < 0.5 THEN
+              RAISE EXCEPTION 'vector top hit = % (%), want serendipity > 0.5',
+                top_headword, top_score;
+            END IF;
+          END $$;
+          """
+          open('/tmp/vector_assert.sql', 'w').write(sql)
+          PYEOF
+          psql -v ON_ERROR_STOP=1 -q -f /tmp/vector_assert.sql
+          echo "vector assertion OK"
