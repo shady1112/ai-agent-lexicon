@@ -169,7 +169,10 @@ public class AgentController {
                 .header(HttpHeaders.CACHE_CONTROL, "no-cache")
                 // Disable proxy buffering so deltas flush immediately.
                 .header("X-Accel-Buffering", "no")
-                .contentType(MediaType.TEXT_EVENT_STREAM)
+                // Explicit UTF-8: answer deltas are often Chinese, and the
+                // bare text/event-stream type leaves charset to guesswork.
+                .contentType(new MediaType("text", "event-stream",
+                        java.nio.charset.StandardCharsets.UTF_8))
                 .body(emitter);
     }
 

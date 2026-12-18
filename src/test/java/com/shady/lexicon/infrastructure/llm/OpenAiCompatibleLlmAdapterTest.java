@@ -121,7 +121,7 @@ class OpenAiCompatibleLlmAdapterTest {
         // dribbles 3 bytes per read to simulate half-packets.
         String sse = ": keepalive\n"
                 + "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"},\n"
-                + "data: \"finish_reason\":null}}]}\n\n"
+                + "data: \"finish_reason\":null}]}\n\n"
                 + "data: {\"choices\":[{\"delta\":{\"content\":\"world\"},"
                 + "\"finish_reason\":\"stop\"}]}\n\n"
                 + "data: [DONE]\n\n";
