@@ -1,0 +1,67 @@
+spring:
+  application:
+    name: ai-agent-lexicon
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/lexicon}
+    username: ${DB_USERNAME:lexicon}
+    password: ${DB_PASSWORD:change-me}
+    hikari:
+      maximum-pool-size: 20
+      pool-name: lexicon-pool
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+  jackson:
+    default-property-inclusion: non_null
+
+server:
+  port: 8080
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+lexicon:
+  security:
+    # Comma-separated API keys for X-Api-Key. Empty = dev mode (no check).
+    api-keys: ${LEXICON_API_KEYS:}
+  llm:
+    base-url: ${LLM_BASE_URL:}
+    api-key: ${LLM_API_KEY:}
+    model: ${LLM_MODEL:}
+    timeout-seconds: 60
+    max-retries: 2
+  embedding:
+    model: ${EMBEDDING_MODEL:}
+    dimension: 1536
+  retrieval:
+    top-k: 8
+    vector-weight: 0.6
+    keyword-weight: 0.4
+  opensearch:
+    url: ${OPENSEARCH_URL:http://localhost:9200}
+    index: lexicon-senses
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      llm:
+        sliding-window-size: 20
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 30s
+  retry:
+    instances:
+      llm:
+        max-attempts: 3
+        wait-duration: 500ms

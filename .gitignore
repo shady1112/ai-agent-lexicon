@@ -1,0 +1,10 @@
+target/
+*.class
+.idea/
+*.iml
+.vscode/
+.env
+*.log
+.DS_Store
+data/raw/
+data/processed/
