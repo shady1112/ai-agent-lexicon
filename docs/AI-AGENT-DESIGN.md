@@ -639,3 +639,12 @@ curl localhost:8080/actuator/health
 - **检索与护栏**：精确查词 → 词形还原（word_form 表/种子词形 + 规则分词器，running→run）→ 全文/关键词检索；回答引用证据与来源。无命中时直接回答「未收录」且不调用 LLM，杜绝编造义项并节省成本。
 - **LLM 接入**：默认 DeepSeek（`https://api.deepseek.com`，`deepseek-flash`，2026-12-18 联调约 1.5 秒返回），智谱 GLM 免费 Flash 作备选（曾 429 限流）。密钥只走 `LLM_API_KEY` 环境变量；`LLM_MAX_TOKENS` 默认 2048 覆盖思考 token；适配器内实现超时、429/5xx 指数退避重试（尊重 Retry-After）——注意该 Bean 以 `new` 方式创建，注解式重试不会生效，故重试逻辑写在适配器内部。
 - **下一步**：全量 ECDICT 导入后的检索质量评测、Embedding 向量化与 pgvector 混合检索、SSE 流式输出、会话记忆落库。
+
+## 21. 阶段 1 落地记录：ECDICT 全量导入（2026-12-18）
+
+- **数据源**：ECDICT（MIT，许可证已核对上游 `LICENSE` 原文），`ecdict.csv` 自 GitHub master 下载：66,009,548 字节、770,611 行，SHA-256 `d1ecbdf9ee2b920afb6f430ca6b6bb9f559588cf0dff86e04bd255f9390843cc`。原始与规范化数据只落本地 `data/raw/`、`data/processed/`（gitignore），绝不入 Git、绝不进 Flyway 迁移；仓内仅保留 50 条 MIT 样例（`data/sample/`，供 CI 真实导入验证）。
+- **规范化要点（全量实测发现）**：上游 `pos` 列全空，词性改从释义行首前缀解析（`n.`/`vt.`/WordNet 式 `v ...`），中英释义按词性合并为义项；79% 词条无英文释义，`definition_en` 改为可空（Flyway `V4`）且绝不用中文回填（防污染英文全文索引）；441,511 条领域释义（`[医]`/`[计]`/`[网络]` 等）保留为带 `register` 的尾部义项，其中 397,108 个词条只有领域释义（多为专名/术语），带 COCA 词频排名的核心词表为 42,231 条；`exchange` 解析出 59,810 组 (词形, lemma)，56,409 个词条带 lemma 覆盖（ran→run、children→child）。
+- **导入方案**：`ecdict_import.py`（--limit/--batch-size/--resume/--dry-run/--words/--expected-sha256，checkpoint 文件含 CSV 校验和，resume 先截断缓冲尾巴防重复）→ `load_jsonl.py` 生成 COPY staging + 分批 UPSERT（默认 20,000/批、39 批，每批更新 `import_job.detail.checkpoint_batch`，--resume-from-batch 断点续传；词条 ON CONFLICT DO UPDATE、义项以 (词性, md5 中英释义) 防重、词形 ON CONFLICT DO NOTHING，全程幂等）。`V4` 迁移补齐索引：lower(lemma)、lower(word_form.lemma)、中文释义 trigram、义项防重表达式索引、import_job 查询索引，`search_tsv` 重建为英文 FTS + 中文 simple 配置拼接。
+- **实测结果**（本地 PostgreSQL 16 + pgvector，真实全量导入，非脚本模拟）：规范化 27 秒（274 MB JSONL）→ 生成 staging 22 秒（约 115 MB TSV）→ 入库约 2–3 分钟（中途因临时盘写满中断，靠 checkpoint 从第 3 批续传成功，顺带实证续传路径）；落库 770,611 词条、866,510 义项（英文释义 198,155 / 中文释义 818,544 / 领域义项 438,155）、59,810 词形，库体积约 747 MB（含索引与 62 条种子）；全量幂等重跑约 50 秒、行数零变化。
+- **检索抽查（真实查询）**：精确查词 run/bank/light/set 多义词性义项齐全；词形 ran→run、children→child、running→run、better→good；生造词 flibbertyzx 无命中（走未收录护栏，不调 LLM）；英文 FTS `unexpected fortunate discovery` 命中 serendipity/serendipitous；中文子串「偶然发现」经 trigram 索引命中。EXPLAIN 实测：精确查词/词形走索引约 0.05–0.2 ms，FTS 约 5 ms，中文 trigram 约 1 ms。
+- **验证边界**：本机无 Java/Maven/Docker，Java 侧靠 CI（新增 `etl` job：pgvector 服务容器 + 迁移 + 50 条样例双跑导入 + 计数/词形/FTS/未收录断言）；全量导入在本机临时 PostgreSQL 实测，生产环境（docker compose 的 pgvector 镜像）命令相同。已知数据质量遗留：上游英文释义偶有截断（如 run 只有名词义项）、领域义项占比高，后续检索排序应按词频/来源加权（阶段 2 混合检索处理）。

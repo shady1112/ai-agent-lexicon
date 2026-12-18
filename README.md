@@ -48,9 +48,23 @@ curl -X POST localhost:8080/api/v1/agent/chat \
 ```
 
 With PostgreSQL up, Flyway `V3__seed_entries.sql` loads the same seed set
-into `dictionary_entry` / `dictionary_sense` / `word_form`. For full
-coverage import ECDICT (MIT, ~770k rows) or Wiktextract; see
-`scripts/etl/README.md`.
+into `dictionary_entry` / `dictionary_sense` / `word_form`, and
+`V4__ecdict_import_indexes.sql` adds the lookup/FTS/trigram indexes for bulk
+data. Full ECDICT coverage (MIT, 770,611 entries — verified end-to-end
+2026-12-18: 866,510 senses, 59,810 word forms, ≈747 MB database) imports
+out of band, never through git or Flyway:
+
+```bash
+python3 scripts/etl/ecdict_import.py --out data/processed/ecdict.jsonl
+python3 scripts/etl/load_jsonl.py data/processed/ecdict.jsonl \
+    --out-dir data/processed/ecdict-load --batch-size 20000
+psql "$DATABASE_URL" -f data/processed/ecdict-load/load.sql
+```
+
+The load is batched, idempotent and resumable from the `import_job`
+checkpoint; raw/normalized data stays in git-ignored `data/raw/` +
+`data/processed/` (only a 50-entry MIT sample is committed, in
+`data/sample/`). Full runbook and measured timings: `scripts/etl/README.md`.
 
 Without an LLM API key the agent runs the offline `MockLlmClient`
 (`LLM_MODE=auto` default): the full routing/retrieval flow works and answers

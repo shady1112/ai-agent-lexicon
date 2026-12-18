@@ -15,3 +15,87 @@ jobs:
           cache: maven
       - name: Build and test
         run: mvn -B verify
+
+  # Dictionary ETL: unit tests + real PostgreSQL import of the committed
+  # 50-entry ECDICT sample (MIT) through the same COPY-staging loader used
+  # for the full 770k-row import, run twice to prove idempotency.
+  etl:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: lexicon
+          POSTGRES_USER: lexicon
+          POSTGRES_PASSWORD: lexicon
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lexicon"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: lexicon
+      PGPASSWORD: lexicon
+      PGDATABASE: lexicon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: ETL unit tests
+        run: python3 scripts/etl/test_etl.py -v
+      - name: Install psql client
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+      - name: Apply Flyway migrations (schema + seed, no bulk data)
+        run: |
+          for f in src/main/resources/db/migration/V*.sql; do
+            echo "== $f"
+            psql -v ON_ERROR_STOP=1 -q -f "$f"
+          done
+      - name: Import ECDICT sample (twice; second run must be a no-op)
+        run: |
+          python3 scripts/etl/load_jsonl.py data/sample/ecdict-sample.jsonl \
+            --out-dir data/processed/ecdict-sample-load --batch-size 20
+          psql -v ON_ERROR_STOP=1 -q -f data/processed/ecdict-sample-load/load.sql
+          psql -v ON_ERROR_STOP=1 -q -f data/processed/ecdict-sample-load/load.sql
+      - name: Assert import results
+        run: |
+          psql -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            entries int; senses int; forms int; jobs int;
+          BEGIN
+            SELECT count(*) INTO entries FROM dictionary_entry e
+              JOIN dictionary_source s ON s.id = e.source_id WHERE s.code = 'ecdict';
+            IF entries <> 50 THEN RAISE EXCEPTION 'ecdict entries = %, want 50', entries; END IF;
+            SELECT count(*) INTO senses FROM dictionary_sense ds
+              JOIN dictionary_entry e ON e.id = ds.entry_id
+              JOIN dictionary_source s ON s.id = e.source_id WHERE s.code = 'ecdict';
+            IF senses < 100 THEN RAISE EXCEPTION 'ecdict senses = %, want >= 100', senses; END IF;
+            SELECT count(*) INTO forms FROM word_form
+              WHERE (lower(form), lemma) IN (('ran','run'), ('children','child'));
+            IF forms <> 2 THEN RAISE EXCEPTION 'ran/children form rows = %, want 2', forms; END IF;
+            IF EXISTS (SELECT 1 FROM dictionary_entry WHERE lower(headword) = 'flibbertyzx') THEN
+              RAISE EXCEPTION 'invented word must not be found';
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM dictionary_sense ds
+                JOIN dictionary_entry e ON e.id = ds.entry_id
+                WHERE e.headword = 'serendipity'
+                  AND ds.search_tsv @@ plainto_tsquery('english', 'unexpected fortunate discovery')) THEN
+              RAISE EXCEPTION 'FTS must find serendipity';
+            END IF;
+            SELECT count(*) INTO jobs FROM import_job
+              WHERE source_code = 'ecdict' AND status = 'done' AND rows_out = 50;
+            IF jobs <> 2 THEN RAISE EXCEPTION 'done import_jobs = %, want 2', jobs; END IF;
+          END $$;
+          SQL
+      - name: Retrieval spot check on the sample
+        run: |
+          python3 scripts/etl/spot_check.py data/sample/ecdict-sample.jsonl \
+            --words run,bank,serendipity,child --forms ran,children \
+            --unknown flibbertyzx > /dev/null
+          echo "spot check OK"
