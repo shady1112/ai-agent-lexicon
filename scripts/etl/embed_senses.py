@@ -155,7 +155,7 @@ def is_retryable_error(status, body_text):
     2026-12-18): billing cannot be fixed by retrying, fail fast instead."""
     if status != 429 and status < 500:
         return False
-    return '"1113"' not in (body_text or "")
+    return status != 429 or '"1113"' not in (body_text or "")
 
 
 class OpenAiEmbedder:

@@ -191,7 +191,7 @@ public class OpenAiCompatibleEmbeddingAdapter implements EmbeddingPort {
      */
     static boolean isRetryable(int status, String body) {
         if (!isRetryableStatus(status)) return false;
-        return body == null || !body.contains("\"1113\"");
+        return status != 429 || body == null || !body.contains("\"1113\"");
     }
 
     static long backoffMillis(int attempt, String retryAfterHeader) {
