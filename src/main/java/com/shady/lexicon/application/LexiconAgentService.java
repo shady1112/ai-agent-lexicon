@@ -30,6 +30,11 @@ public class LexiconAgentService {
 
     private static final Logger log = LoggerFactory.getLogger(LexiconAgentService.class);
 
+    /** Grounding-guardrail answer, shared by blocking and streaming chat. */
+    static final String NOT_FOUND_TEXT =
+            "词典中未收录与该问题相关的词条，无法给出有依据的释义。"
+                    + "请确认拼写，或导入更完整的词典数据（ECDICT/Wiktextract）后重试。";
+
     /** Question boilerplate stripped before embedding the query text. */
     private static final List<String> QUERY_STOP_PHRASES = List.of(
             "是什么意思", "什么意思", "请解释一下", "请解释", "解释一下",
@@ -73,9 +78,7 @@ public class LexiconAgentService {
             // Grounding guardrail: never let the model invent a definition
             // for a word the dictionary does not contain. Short-circuit
             // before any LLM call (also saves tokens/cost).
-            return new AgentReply(intent,
-                    "词典中未收录与该问题相关的词条，无法给出有依据的释义。"
-                            + "请确认拼写，或导入更完整的词典数据（ECDICT/Wiktextract）后重试。",
+            return new AgentReply(intent, NOT_FOUND_TEXT,
                     evidence, "none (no evidence)");
         }
         if (!llm.isConfigured()) {
@@ -85,6 +88,112 @@ public class LexiconAgentService {
                 new LlmPort.Message("system", systemPrompt()),
                 new LlmPort.Message("user", userPrompt(intent, message, retrieval))));
         return new AgentReply(intent, result.content(), evidence, result.model());
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 3: streaming chat (SSE). Event order is always:
+    //   evidence -> delta* -> done        (success, incl. no-evidence)
+    //   evidence -> delta* -> error       (provider failure mid-stream)
+    //   error                             (retrieval failed pre-evidence)
+    // Client disconnect surfaces as StreamCancelledException from the sink
+    // (or isCancelled) and stops everything silently: no done, no error.
+    // ------------------------------------------------------------------
+
+    /** Downstream of a streaming answer; implemented by the API layer. */
+    public interface StreamSink {
+        void onEvidence(Intent intent, List<DictionaryEntry> evidence);
+
+        void onDelta(String text);
+
+        void onDone(StreamDone done);
+
+        void onError(String code, String message, boolean retryable);
+
+        default boolean isCancelled() {
+            return false;
+        }
+    }
+
+    /** Terminal metadata of a successful stream (the SSE done event). */
+    public record StreamDone(Intent intent, String model, String mode,
+                             int promptTokens, int completionTokens,
+                             String finishReason) {
+    }
+
+    public void chatStream(String message, StreamSink sink) {
+        Intent intent = router.route(message);
+        Retrieval retrieval;
+        try {
+            retrieval = retrieve(message);
+        } catch (RuntimeException e) {
+            log.warn("Retrieval failed before streaming: {}", e.getMessage());
+            if (!sink.isCancelled()) {
+                sink.onError("RETRIEVAL_ERROR",
+                        "Dictionary retrieval failed; please retry.", true);
+            }
+            return;
+        }
+        List<DictionaryEntry> evidence = retrieval.evidence();
+        try {
+            sink.onEvidence(intent, evidence);
+            if (evidence.isEmpty()) {
+                // Same guardrail as chat(): stream the not-in-dictionary
+                // answer, never call the LLM without evidence.
+                emitChunked(sink, NOT_FOUND_TEXT);
+                sink.onDone(new StreamDone(intent, "none (no evidence)",
+                        "no-evidence", 0, 0, "no_evidence"));
+                return;
+            }
+            if (!llm.isConfigured()) {
+                emitChunked(sink, summarize(intent, evidence));
+                sink.onDone(new StreamDone(intent, "offline-stub", "offline",
+                        0, 0, "stop"));
+                return;
+            }
+            LlmPort.StreamResult result = llm.chatStream(List.of(
+                    new LlmPort.Message("system", systemPrompt()),
+                    new LlmPort.Message("user", userPrompt(intent, message, retrieval))),
+                    new LlmPort.StreamHandler() {
+                        @Override
+                        public void onDelta(String text) {
+                            sink.onDelta(text);
+                        }
+
+                        @Override
+                        public boolean isCancelled() {
+                            return sink.isCancelled();
+                        }
+                    });
+            if (sink.isCancelled()) {
+                return;
+            }
+            sink.onDone(new StreamDone(intent, result.model(), llm.mode(),
+                    result.promptTokens(), result.completionTokens(),
+                    result.finishReason() == null ? "stop" : result.finishReason()));
+        } catch (LlmPort.StreamCancelledException e) {
+            // Client disconnected: upstream already aborted by the adapter;
+            // nothing more may be sent on this stream.
+            log.debug("Stream cancelled by client (intent={})", intent);
+        } catch (LlmPort.StreamException e) {
+            if (!sink.isCancelled()) {
+                sink.onError(e.code(), e.getMessage(), e.retryable());
+            }
+        } catch (RuntimeException e) {
+            log.warn("Streaming chat failed (intent={}): {}", intent, e.getMessage());
+            if (!sink.isCancelled()) {
+                sink.onError("INTERNAL_ERROR",
+                        "Streaming answer failed; please retry.", true);
+            }
+        }
+    }
+
+    private void emitChunked(StreamSink sink, String text) {
+        for (String chunk : LlmPort.chunkText(text, 32)) {
+            if (sink.isCancelled()) {
+                throw new LlmPort.StreamCancelledException();
+            }
+            sink.onDelta(chunk);
+        }
     }
 
     private record Retrieval(List<DictionaryEntry> evidence, List<String> formNotes) {

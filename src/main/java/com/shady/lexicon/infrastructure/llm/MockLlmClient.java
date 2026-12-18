@@ -20,6 +20,34 @@ public class MockLlmClient implements LlmPort {
     }
 
     @Override
+    public String mode() {
+        return "mock";
+    }
+
+    /**
+     * Stage 3: mock streaming. Renders the same template answer as
+     * {@link #chat} and emits it in small chunks (concatenation equals the
+     * blocking answer exactly), honouring client cancellation between
+     * chunks. No artificial delay: tests and demos stay fast; a real
+     * provider supplies the pacing in production.
+     */
+    @Override
+    public StreamResult chatStream(List<Message> messages, StreamHandler handler) {
+        if (handler.isCancelled()) {
+            throw new StreamCancelledException();
+        }
+        ChatResult result = chat(messages);
+        for (String chunk : LlmPort.chunkText(result.content(), 24)) {
+            if (handler.isCancelled()) {
+                throw new StreamCancelledException();
+            }
+            handler.onDelta(chunk);
+        }
+        return new StreamResult(result.model(), result.promptTokens(),
+                result.completionTokens(), "stop");
+    }
+
+    @Override
     public ChatResult chat(List<Message> messages) {
         String user = messages.stream()
                 .filter(m -> "user".equals(m.role()))

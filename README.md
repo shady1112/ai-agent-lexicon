@@ -150,6 +150,66 @@ senses. Storage is the real cost: dense 1024-dim vectors extrapolate to
 ~3.5 GB table + ~6.8 GB HNSW at full scale (~0.8 GB core-only), so embed
 core-first and expand if recall data justifies it.
 
+
+## Streaming answers (stage 3: SSE)
+
+`POST /api/v1/agent/chat/stream` is the streaming twin of
+`/api/v1/agent/chat` (same request body, same retrieval and grounding
+guardrail; the blocking endpoint is unchanged). It responds
+`text/event-stream` with this event order:
+
+```
+evidence -> delta* -> done      success (including no-evidence)
+evidence -> delta* -> error     provider failure after the stream opened
+error                           retrieval failed before evidence
+```
+
+Validation/auth failures happen before the stream opens and keep the usual
+JSON error shape instead of an SSE event.
+
+| Event | Data (JSON) | Meaning |
+|---|---|---|
+| `evidence` | `{"intent":"LOOKUP","grounded":true,"evidence":[ ...entries with sourceCode... ]}` | Retrieval result, sent first so clients can render citations before the answer. `grounded:false` + empty `evidence` = not in the dictionary; no LLM is called. |
+| `delta` | `{"text":"ran 是 run "}` | Incremental answer text. Concatenating all deltas yields the full answer. |
+| `done` | `{"intent":"LOOKUP","model":"deepseek-flash","mode":"provider","usage":{"promptTokens":120,"completionTokens":45},"finishReason":"stop"}` | Terminal success. `mode` is `provider` \| `mock` \| `offline` \| `no-evidence`; `finishReason` is `stop` / `length` / `no_evidence`. Usage is provider-reported and may be `0` when the provider omits it. |
+| `error` | `{"code":"LLM_RATE_LIMITED","message":"...","retryable":true}` | Terminal failure; no `done` follows and deltas already sent are never replayed. Codes: `LLM_RATE_LIMITED` (429), `LLM_UPSTREAM_ERROR` (5xx / in-band error), `LLM_TIMEOUT`, `LLM_AUTH_FAILED`, `LLM_UPSTREAM_REJECTED`, `LLM_EMPTY_CONTENT`, `LLM_NOT_CONFIGURED`, `RETRIEVAL_ERROR`, `INTERNAL_ERROR`. |
+
+```bash
+curl -N -X POST localhost:8080/api/v1/agent/chat/stream \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: text/event-stream' \
+  -d '{"message": "ran 是什么意思"}'
+# event:evidence
+# data:{"intent":"LOOKUP","grounded":true,"evidence":[{"headword":"run","sourceCode":"seed-demo", ...}]}
+#
+# event:delta
+# data:{"text":"（离线 Mock 模式，未调用外部 LLM）根据词典证据：\n"}
+#
+# event:delta
+# data:{"text":"Form resolution: ran is an inflected form of run\n[run] ..."}
+#
+# event:done
+# data:{"intent":"LOOKUP","model":"mock-lexicon","mode":"mock","usage":{"promptTokens":0,"completionTokens":0},"finishReason":"stop"}
+```
+
+Unknown words stream the same way -- `evidence` with `grounded:false`, a
+`delta` saying 未收录 (not in the dictionary), then `done` with
+`mode:"no-evidence"` -- without calling the LLM, exactly like the blocking
+endpoint.
+
+Real-provider mode posts `stream=true` (plus
+`stream_options.include_usage`) to the same OpenAI-compatible endpoint with
+the same `LLM_MAX_TOKENS` / temperature configuration. Thinking traces
+(`reasoning_content` deltas from DeepSeek/GLM reasoning models) are
+**dropped server-side**: never forwarded as answer text and not exposed as
+a separate event. Retries (429/5xx, honouring `Retry-After`) apply only
+before the first delta; after that a failure ends the stream with an
+`error` event rather than replaying text. `LLM_TIMEOUT_SECONDS` is the idle
+timeout between upstream chunks, `LEXICON_STREAM_TIMEOUT_SECONDS`
+(default 120) caps the whole stream, and a client disconnect cancels the
+upstream request between chunks. Mock mode streams the template answer in
+chunks with no network and no key, so the full flow works offline.
+
 ## API examples
 
 ```bash
@@ -158,6 +218,11 @@ curl -X POST localhost:8080/api/v1/agent/chat \
   -H 'Content-Type: application/json' \
   -H 'X-Api-Key: <your-key>' \
   -d '{"message": "serendipity 是什么意思？用它造个句"}'
+
+# Streaming agent chat (SSE: evidence -> delta* -> done; -N disables buffering)
+curl -N -X POST localhost:8080/api/v1/agent/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"message": "ran 是什么意思"}'
 
 # Direct lookup (no LLM, fast path)
 curl localhost:8080/api/v1/words/serendipity -H 'X-Api-Key: <your-key>'

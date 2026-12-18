@@ -52,6 +52,11 @@ lexicon:
     max-tokens: ${LLM_MAX_TOKENS:2048}
     timeout-seconds: ${LLM_TIMEOUT_SECONDS:60}
     max-retries: ${LLM_MAX_RETRIES:2}
+  stream:
+    # Stage 3 SSE: emitter lifetime cap. The upstream idle timeout between
+    # provider chunks is llm.timeout-seconds above; client disconnect
+    # cancels the upstream request between chunks.
+    timeout-seconds: ${LEXICON_STREAM_TIMEOUT_SECONDS:120}
   # Stage 2 hybrid retrieval. Vector channel is OFF by default: behaviour
   # is then exactly stage 1 (exact -> lemma -> keyword). Enable with
   # LEXICON_VECTOR_ENABLED=true plus an embedding provider below, after

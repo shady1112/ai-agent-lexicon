@@ -7,6 +7,15 @@ import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -21,6 +30,16 @@ import java.util.Map;
  * with {@code new} in LlmConfig, so AOP-based @Retry/@CircuitBreaker would
  * silently not apply. Retries cover HTTP 429 (rate limit, honours
  * Retry-After) and 5xx / IO failures with exponential backoff.
+ *
+ * Stage 3 streaming ({@link #chatStream}) posts {@code stream=true} and
+ * parses the provider's SSE increments. Thinking traces
+ * ({@code reasoning_content} / {@code reasoning} deltas) are deliberately
+ * dropped, never forwarded as answer text and not exposed as a separate
+ * event. Retries apply only before the first delta is emitted -- replaying
+ * a half-sent answer would duplicate text -- after that, failures surface
+ * as a {@link StreamException} for the SSE error event. Client disconnect
+ * is checked between upstream chunks; closing the response stream and
+ * disconnecting aborts the upstream request.
  */
 public class OpenAiCompatibleLlmAdapter implements LlmPort {
 
@@ -122,6 +141,271 @@ public class OpenAiCompatibleLlmAdapter implements LlmPort {
         }
         throw lastFailure == null
                 ? new IllegalStateException("LLM call failed") : lastFailure;
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 3: streaming chat completions (OpenAI-compatible SSE)
+    // ------------------------------------------------------------------
+
+    /** Request body for a streaming call; same model/messages/temperature/
+     *  max_tokens configuration as the blocking call, plus stream flags.
+     *  stream_options.include_usage asks the provider for a final usage
+     *  chunk (DeepSeek/GLM/OpenAI support it); when a provider omits usage
+     *  anyway, the done event reports zeros rather than an estimate. */
+    static Map<String, Object> streamRequestBody(String model,
+                                                 List<Message> messages,
+                                                 int maxTokens) {
+        return Map.of(
+                "model", model,
+                "messages", messages.stream()
+                        .map(m -> Map.of("role", m.role(), "content", m.content()))
+                        .toList(),
+                "temperature", 0.2,
+                "max_tokens", maxTokens,
+                "stream", true,
+                "stream_options", Map.of("include_usage", true));
+    }
+
+    /** Stable SSE error code for an upstream HTTP status. */
+    static String errorCodeForStatus(int status) {
+        if (status == 429) return "LLM_RATE_LIMITED";
+        if (status == 401 || status == 403) return "LLM_AUTH_FAILED";
+        if (status == 408) return "LLM_TIMEOUT";
+        if (status >= 500) return "LLM_UPSTREAM_ERROR";
+        return "LLM_UPSTREAM_REJECTED";
+    }
+
+    static String errorMessageForStatus(int status) {
+        return switch (errorCodeForStatus(status)) {
+            case "LLM_RATE_LIMITED" ->
+                    "LLM provider rate limited the request (HTTP 429); retry later.";
+            case "LLM_AUTH_FAILED" ->
+                    "LLM provider rejected the configured credentials (HTTP "
+                            + status + ").";
+            case "LLM_TIMEOUT" ->
+                    "LLM provider timed out (HTTP 408); please retry.";
+            case "LLM_UPSTREAM_ERROR" ->
+                    "LLM provider failed (HTTP " + status + "); please retry.";
+            default ->
+                    "LLM provider rejected the request (HTTP " + status + ").";
+        };
+    }
+
+    @Override
+    public StreamResult chatStream(List<Message> messages, StreamHandler handler) {
+        if (!isConfigured()) {
+            throw new StreamException("LLM_NOT_CONFIGURED",
+                    "LLM is not configured (LLM_BASE_URL/LLM_API_KEY/LLM_MODEL)",
+                    false);
+        }
+        final String bodyJson;
+        try {
+            bodyJson = mapper.writeValueAsString(
+                    streamRequestBody(model, messages, maxTokens));
+        } catch (IOException e) {
+            throw new StreamException("INTERNAL_ERROR",
+                    "Failed to build LLM streaming request.", false);
+        }
+        boolean[] anyDelta = {false};
+        StreamHandler tracking = new StreamHandler() {
+            @Override
+            public void onDelta(String text) {
+                anyDelta[0] = true;
+                handler.onDelta(text);
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return handler.isCancelled();
+            }
+        };
+        for (int attempt = 0; ; attempt++) {
+            if (handler.isCancelled()) {
+                throw new StreamCancelledException();
+            }
+            try {
+                return openAndConsume(bodyJson, tracking);
+            } catch (StreamCancelledException e) {
+                throw e;
+            } catch (StreamException e) {
+                // Retry only while nothing has been sent downstream.
+                if (anyDelta[0] || !e.retryable() || attempt >= maxRetries) {
+                    throw e;
+                }
+                sleep(e.retryAfterMillis() >= 0
+                        ? e.retryAfterMillis()
+                        : backoffMillis(attempt, null));
+            }
+        }
+    }
+
+    private StreamResult openAndConsume(String bodyJson, StreamHandler handler) {
+        HttpURLConnection conn = null;
+        try {
+            String url = baseUrl.replaceAll("/+$", "") + "/chat/completions";
+            conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(10_000);
+            // Read timeout = idle timeout between upstream chunks.
+            conn.setReadTimeout(timeoutSeconds * 1000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "text/event-stream");
+            conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(bodyJson.getBytes(StandardCharsets.UTF_8));
+            }
+            int status = conn.getResponseCode();
+            if (status != 200) {
+                drainQuietly(conn.getErrorStream());
+                throw new StreamException(errorCodeForStatus(status),
+                        errorMessageForStatus(status),
+                        isRetryableStatus(status) || status == 408,
+                        backoffMillis(0, conn.getHeaderField("Retry-After")));
+            }
+            // Closing this stream (completion, error or client disconnect)
+            // aborts the upstream request; disconnect() in finally too.
+            try (InputStream in = conn.getInputStream()) {
+                return consumeSse(in, handler, mapper, model, maxTokens);
+            }
+        } catch (StreamException | StreamCancelledException e) {
+            throw e;
+        } catch (SocketTimeoutException e) {
+            throw new StreamException("LLM_TIMEOUT",
+                    "LLM provider did not send data within " + timeoutSeconds
+                            + "s; please retry.", true);
+        } catch (IOException e) {
+            throw new StreamException("LLM_UPSTREAM_IO",
+                    "Connection to the LLM provider failed; please retry.", true);
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private static void drainQuietly(InputStream in) {
+        if (in == null) return;
+        try (in) {
+            in.readNBytes(4096);
+        } catch (IOException ignored) {
+            // error path only; the status already carries the signal
+        }
+    }
+
+    /**
+     * Parse an OpenAI-compatible SSE stream, forwarding only answer-content
+     * deltas. Handles comment/keepalive lines, multi-line {@code data:}
+     * payloads (joined with newline per the SSE spec), arbitrary transport
+     * chunk boundaries (line-based reading), a final usage chunk, an
+     * in-band {@code error} object and the {@code [DONE]} terminator.
+     * {@code reasoning_content} deltas are dropped by design. A stream that
+     * produced reasoning but no content fails loudly, mirroring the
+     * blocking path's empty-content guard.
+     */
+    static StreamResult consumeSse(InputStream in, StreamHandler handler,
+                                   ObjectMapper mapper, String model,
+                                   int maxTokens) throws IOException {
+        class State {
+            String resultModel = model;
+            String finishReason = "stop";
+            int promptTokens;
+            int completionTokens;
+            boolean sawContent;
+            boolean sawDone;
+
+            void dispatch(String payload) {
+                if (payload.isBlank()) return;
+                if ("[DONE]".equals(payload.trim())) {
+                    sawDone = true;
+                    return;
+                }
+                JsonNode root;
+                try {
+                    root = mapper.readTree(payload);
+                } catch (IOException e) {
+                    throw new StreamException("LLM_STREAM_PARSE_ERROR",
+                            "LLM provider sent a malformed streaming chunk.",
+                            false);
+                }
+                JsonNode error = root.path("error");
+                if (!error.isMissingNode() && !error.isNull()) {
+                    String detail = error.path("message").asText("");
+                    throw new StreamException("LLM_UPSTREAM_ERROR",
+                            "LLM provider reported a streaming error"
+                                    + (detail.isBlank() ? "."
+                                            : ": " + abbreviate(detail)),
+                            true);
+                }
+                if (root.hasNonNull("model")) {
+                    resultModel = root.path("model").asText(resultModel);
+                }
+                JsonNode usage = root.path("usage");
+                if (usage.isObject()) {
+                    promptTokens = usage.path("prompt_tokens").asInt(promptTokens);
+                    completionTokens = usage.path("completion_tokens")
+                            .asInt(completionTokens);
+                }
+                for (JsonNode choice : root.path("choices")) {
+                    JsonNode delta = choice.path("delta");
+                    // reasoning_content / reasoning: thinking trace, dropped.
+                    String content = delta.path("content").asText("");
+                    if (!content.isEmpty()) {
+                        if (handler.isCancelled()) {
+                            throw new StreamCancelledException();
+                        }
+                        sawContent = true;
+                        handler.onDelta(content);
+                    }
+                    if (choice.hasNonNull("finish_reason")) {
+                        finishReason = choice.path("finish_reason").asText("stop");
+                    }
+                }
+            }
+        }
+        State state = new State();
+        BufferedReader reader = new BufferedReader(
+                new InputStreamReader(in, StandardCharsets.UTF_8));
+        StringBuilder data = new StringBuilder();
+        String line;
+        while ((line = reader.readLine()) != null) {
+            if (handler.isCancelled()) {
+                throw new StreamCancelledException();
+            }
+            if (line.isEmpty()) {
+                if (!data.isEmpty()) {
+                    state.dispatch(data.toString());
+                    data.setLength(0);
+                    if (state.sawDone) break;
+                }
+            } else if (line.startsWith(":")) {
+                // SSE comment / provider keepalive: ignore.
+            } else if (line.startsWith("data:")) {
+                String part = line.substring(5);
+                if (part.startsWith(" ")) {
+                    part = part.substring(1);
+                }
+                if (!data.isEmpty()) {
+                    data.append('\n');
+                }
+                data.append(part);
+            }
+            // Other SSE fields (event:/id:/retry:) carry nothing we need.
+        }
+        if (!state.sawDone && !data.isEmpty()) {
+            // Provider closed without a trailing blank line.
+            state.dispatch(data.toString());
+        }
+        if (!state.sawContent) {
+            throw new StreamException("LLM_EMPTY_CONTENT",
+                    "LLM returned no answer content (finish_reason="
+                            + state.finishReason + "); increase LLM_MAX_TOKENS"
+                            + " (current " + maxTokens
+                            + ") or disable the model's thinking mode",
+                    false);
+        }
+        return new StreamResult(state.resultModel, state.promptTokens,
+                state.completionTokens, state.finishReason);
     }
 
     private record Response(int status, String body, String retryAfter) {
