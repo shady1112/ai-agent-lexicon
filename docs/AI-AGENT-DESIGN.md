@@ -601,3 +601,23 @@ curl localhost:8080/actuator/health
 7. **保质量**：评测集 + 检索/生成指标 + 变更回归门禁 + 线上反馈闭环。
 8. **上线运维**：CI/CD、容器/K8s、可观测性、审计、备份与降级预案。
 9. **持续迭代**：按评测与线上指标排优先级，提示词/模型/数据版本全程可追溯。
+
+
+---
+
+## 附录：LLM 供应商配置（2026-12-18 核实）
+
+无 API key 时默认 `LLM_MODE=auto` 自动启用离线 `MockLlmClient`，主流程
+（意图路由→检索→模板化生成→证据返回）可完整跑通；`LLM_MODE=mock/openai`
+可强制指定。真实供应商均为 OpenAI 兼容接口，只改环境变量
+`LLM_BASE_URL/LLM_API_KEY/LLM_MODEL`，密钥禁止入库/入仓。
+
+| 供应商 | Base URL | 示例模型 | 注册与费用（以官方控制台为准） |
+|---|---|---|---|
+| 智谱 GLM（BigModel） | `https://open.bigmodel.cn/api/paas/v4` | `glm-4.7-flash` | 国内手机号注册；Flash 系列为免费模型，有并发/速率限制 |
+| 阿里云百炼（通义千问） | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` | 阿里云账号开通百炼；新人免费额度约每模型 100 万 tokens、90 天（华北2）；额度后按量付费需实名 |
+| DeepSeek | `https://api.deepseek.com` | `deepseek-flash` | 平台注册后预充值（支付宝/微信等）；旧名 `deepseek-chat` 已于 2026-07 停用 |
+
+推荐顺序：先用智谱免费 Flash 跑通联调（零成本），质量/并发不够再切
+百炼免费额度或 DeepSeek 预充值。账号须由使用人本人注册，key 通过安全
+通道交付，禁止发在聊天或提交到仓库。

@@ -37,6 +37,8 @@ lexicon:
     # Comma-separated API keys for X-Api-Key. Empty = dev mode (no check).
     api-keys: ${LEXICON_API_KEYS:}
   llm:
+    # auto = real provider when key set, else offline MockLlmClient; mock/openai force one
+    mode: ${LLM_MODE:auto}
     base-url: ${LLM_BASE_URL:}
     api-key: ${LLM_API_KEY:}
     model: ${LLM_MODEL:}

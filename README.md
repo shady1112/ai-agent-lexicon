@@ -35,9 +35,21 @@ docker compose up -d postgres redis opensearch
 mvn spring-boot:run         # Flyway creates the schema on first boot
 ```
 
-Without an LLM configured the agent runs in offline mode and returns
-structured dictionary evidence. To enable generation, set `LLM_BASE_URL`,
-`LLM_API_KEY` and `LLM_MODEL` (any OpenAI-compatible endpoint).
+Without an LLM API key the agent runs the offline `MockLlmClient`
+(`LLM_MODE=auto` default): the full routing/retrieval flow works and answers
+are template-rendered from retrieved dictionary evidence, no network needed.
+Force it with `LLM_MODE=mock`, or enable a real provider by setting
+`LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` (any OpenAI-compatible
+endpoint; keys only via environment variables, never committed):
+
+| Provider | LLM_BASE_URL | Example LLM_MODEL | Notes |
+|---|---|---|---|
+| Zhipu GLM (BigModel) | `https://open.bigmodel.cn/api/paas/v4` | `glm-4.7-flash` | Free Flash models; register with a mainland phone number |
+| Alibaba Qwen (Bailian) | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` | New-user free quota (~1M tokens/model, 90 days, Beijing region) |
+| DeepSeek | `https://api.deepseek.com` | `deepseek-flash` | Prepaid balance (Alipay/WeChat Pay); legacy `deepseek-chat` retired 2026-07 |
+
+Provider terms change; verify model names and quotas in the official console
+before production use.
 
 Import dictionary data with the ETL in `scripts/etl/` (see its README).
 

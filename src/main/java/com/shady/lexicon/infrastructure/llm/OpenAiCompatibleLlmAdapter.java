@@ -7,7 +7,6 @@ import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import io.github.resilience4j.retry.annotation.Retry;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
-import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
 import java.util.List;
@@ -19,7 +18,6 @@ import java.util.Map;
  * Configure via LLM_BASE_URL / LLM_API_KEY / LLM_MODEL. No vendor SDK lock-in.
  * Streaming (SSE) variant: see docs/AI-AGENT-DESIGN.md section on LLM access.
  */
-@Component
 public class OpenAiCompatibleLlmAdapter implements LlmPort {
 
     private final String baseUrl;
