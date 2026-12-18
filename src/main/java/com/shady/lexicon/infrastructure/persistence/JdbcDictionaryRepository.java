@@ -3,7 +3,6 @@ package com.shady.lexicon.infrastructure.persistence;
 import com.shady.lexicon.application.DictionaryRepository;
 import com.shady.lexicon.domain.DictionaryEntry;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.stereotype.Repository;
 
 import java.sql.Array;
 import java.util.ArrayList;
@@ -16,7 +15,6 @@ import java.util.Optional;
  * PostgreSQL implementation: exact + trigram fuzzy + tsvector keyword search.
  * Vector search uses pgvector cosine distance when embeddings exist.
  */
-@Repository
 public class JdbcDictionaryRepository implements DictionaryRepository {
 
     private final JdbcTemplate jdbc;

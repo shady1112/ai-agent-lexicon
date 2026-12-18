@@ -49,9 +49,11 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:-change-me}
       REDIS_HOST: redis
       OPENSEARCH_URL: http://opensearch:9200
-      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODE: ${LLM_MODE:-auto}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-2048}
       LEXICON_API_KEYS: ${LEXICON_API_KEYS:-}
     ports:
       - "8080:8080"

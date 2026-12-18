@@ -19,6 +19,7 @@ class EnglishTokenizerTest {
     @Test
     void lemmatizeBasicForms() {
         assertEquals("study", tokenizer.lemmatize("studies"));
-        assertEquals("run", tokenizer.lemmatize("running").substring(0, 3));
+        assertEquals("run", tokenizer.lemmatize("running"));
+        assertEquals("stop", tokenizer.lemmatize("stopped"));
     }
 }

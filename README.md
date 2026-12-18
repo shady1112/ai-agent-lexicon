@@ -32,8 +32,25 @@ licence. Every entry keeps its source and licence for attribution.
 ```bash
 cp .env.example .env        # adjust passwords; LLM keys optional
 docker compose up -d postgres redis opensearch
-mvn spring-boot:run         # Flyway creates the schema on first boot
+mvn spring-boot:run         # Flyway creates schema + seed entries on first boot
 ```
+
+Zero-infrastructure demo (no database, no Docker, no LLM key): the bundled
+62-entry seed set (`data/seed/seed-entries.jsonl`, project-authored example
+data, MIT) is served from memory and answers are template-rendered:
+
+```bash
+LEXICON_DATA_MODE=seed SPRING_FLYWAY_ENABLED=false mvn spring-boot:run
+curl -X POST localhost:8080/api/v1/agent/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"message": "ran 是什么意思"}'
+# -> evidence: [run] from seed-demo; unknown words answer 未收录, never invented
+```
+
+With PostgreSQL up, Flyway `V3__seed_entries.sql` loads the same seed set
+into `dictionary_entry` / `dictionary_sense` / `word_form`. For full
+coverage import ECDICT (MIT, ~770k rows) or Wiktextract; see
+`scripts/etl/README.md`.
 
 Without an LLM API key the agent runs the offline `MockLlmClient`
 (`LLM_MODE=auto` default): the full routing/retrieval flow works and answers
@@ -44,14 +61,24 @@ endpoint; keys only via environment variables, never committed):
 
 | Provider | LLM_BASE_URL | Example LLM_MODEL | Notes |
 |---|---|---|---|
-| Zhipu GLM (BigModel) | `https://open.bigmodel.cn/api/paas/v4` | `glm-4.7-flash` | Free Flash models; register with a mainland phone number |
+| **DeepSeek (default)** | `https://api.deepseek.com` | `deepseek-flash` | Prepaid balance (Alipay/WeChat Pay); verified 2026-12-18, ~1.5s replies; legacy `deepseek-chat` retired |
+| Zhipu GLM (BigModel, backup) | `https://open.bigmodel.cn/api/paas/v4` | `glm-4.7-flash` | Free Flash models; register with a mainland phone number; may rate-limit (429) |
 | Alibaba Qwen (Bailian) | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` | New-user free quota (~1M tokens/model, 90 days, Beijing region) |
-| DeepSeek | `https://api.deepseek.com` | `deepseek-flash` | Prepaid balance (Alipay/WeChat Pay); legacy `deepseek-chat` retired 2026-07 |
 
 Provider terms change; verify model names and quotas in the official console
 before production use.
 
+Thinking/reasoning models (verified with `glm-4.7-flash`, 2026-12-18) spend
+completion tokens on their thinking trace first: `LLM_MAX_TOKENS` defaults to
+2048 so the answer is not starved, and an empty-content response now fails
+loudly with a hint instead of returning a blank answer. Free tiers also rate
+limit (HTTP 429 observed on the second GLM Flash call); the adapter retries 429/5xx with exponential backoff (honouring
+Retry-After) to absorb transient limits, sustained limits need a
+paid tier or a second provider.
+
 Import dictionary data with the ETL in `scripts/etl/` (see its README).
+Grounding guardrail: when retrieval finds no evidence the agent answers
+"未收录" (not in the dictionary) without calling the LLM at all.
 
 ## API examples
 

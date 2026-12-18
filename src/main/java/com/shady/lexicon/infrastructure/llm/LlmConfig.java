@@ -20,11 +20,15 @@ public class LlmConfig {
             @Value("${lexicon.llm.mode:auto}") String mode,
             @Value("${lexicon.llm.base-url:}") String baseUrl,
             @Value("${lexicon.llm.api-key:}") String apiKey,
-            @Value("${lexicon.llm.model:}") String model) {
+            @Value("${lexicon.llm.model:}") String model,
+            @Value("${lexicon.llm.max-tokens:2048}") int maxTokens,
+            @Value("${lexicon.llm.timeout-seconds:60}") int timeoutSeconds,
+            @Value("${lexicon.llm.max-retries:2}") int maxRetries) {
         boolean configured = !baseUrl.isBlank() && !apiKey.isBlank() && !model.isBlank();
         if ("mock".equalsIgnoreCase(mode) || ("auto".equalsIgnoreCase(mode) && !configured)) {
             return new MockLlmClient();
         }
-        return new OpenAiCompatibleLlmAdapter(baseUrl, apiKey, model);
+        return new OpenAiCompatibleLlmAdapter(baseUrl, apiKey, model, maxTokens,
+                timeoutSeconds, maxRetries);
     }
 }

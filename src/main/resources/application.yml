@@ -33,17 +33,25 @@ management:
         enabled: true
 
 lexicon:
+  data:
+    # jdbc = PostgreSQL (default); seed = in-memory seed entries, no database
+    # (combine with SPRING_FLYWAY_ENABLED=false for a zero-infra demo)
+    mode: ${LEXICON_DATA_MODE:jdbc}
   security:
     # Comma-separated API keys for X-Api-Key. Empty = dev mode (no check).
     api-keys: ${LEXICON_API_KEYS:}
   llm:
     # auto = real provider when key set, else offline MockLlmClient; mock/openai force one
     mode: ${LLM_MODE:auto}
-    base-url: ${LLM_BASE_URL:}
+    # Default provider: DeepSeek (OpenAI-compatible). Backup: Zhipu GLM
+    # LLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4 LLM_MODEL=glm-4.7-flash
+    base-url: ${LLM_BASE_URL:https://api.deepseek.com}
     api-key: ${LLM_API_KEY:}
-    model: ${LLM_MODEL:}
-    timeout-seconds: 60
-    max-retries: 2
+    model: ${LLM_MODEL:deepseek-flash}
+    # Output budget incl. thinking trace; thinking models need headroom or content comes back empty
+    max-tokens: ${LLM_MAX_TOKENS:2048}
+    timeout-seconds: ${LLM_TIMEOUT_SECONDS:60}
+    max-retries: ${LLM_MAX_RETRIES:2}
   embedding:
     model: ${EMBEDDING_MODEL:}
     dimension: 1536

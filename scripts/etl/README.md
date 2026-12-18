@@ -28,3 +28,26 @@ If you hold an Oxford Dictionaries API licence, implement the optional
 8. **Verify** — row counts, spot checks, retrieval smoke tests; write `import_job`.
 
 See `docs/AI-AGENT-DESIGN.md` for the full design.
+
+## Runnable paths (P1)
+
+Seed set (bundled, 62 project-authored entries, MIT) — loaded automatically
+by Flyway `V3__seed_entries.sql`, or served from memory with
+`LEXICON_DATA_MODE=seed`. Regenerate the migration after editing the seed:
+
+```bash
+python3 scripts/etl/generate_seed_migration.py
+```
+
+ECDICT full import (MIT, ~66 MB CSV, ~770k rows):
+
+```bash
+python3 scripts/etl/ecdict_import.py --limit 1000   # smoke test first
+python3 scripts/etl/ecdict_import.py                # full download + normalize
+python3 scripts/etl/load_jsonl.py data/processed/ecdict.jsonl data/processed/ecdict.sql
+psql "postgresql://lexicon:lexicon@localhost:5432/lexicon" -f data/processed/ecdict.sql
+```
+
+`load_jsonl.py` also accepts Wiktextract-normalized JSONL. Generated SQL is
+idempotent (re-runs skip existing entries/senses/forms) and records each run
+in `import_job`. Every record keeps `source` + `licence` for attribution.

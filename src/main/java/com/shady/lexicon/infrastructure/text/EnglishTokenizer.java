@@ -37,10 +37,20 @@ public class EnglishTokenizer {
     public String lemmatize(String token) {
         String t = token.toLowerCase(Locale.ROOT);
         if (t.endsWith("ies") && t.length() > 4) return t.substring(0, t.length() - 3) + "y";
-        if (t.endsWith("ing") && t.length() > 5) return t.substring(0, t.length() - 3);
-        if (t.endsWith("ed") && t.length() > 4) return t.substring(0, t.length() - 2);
+        if (t.endsWith("ing") && t.length() > 5) return undouble(t.substring(0, t.length() - 3));
+        if (t.endsWith("ed") && t.length() > 4) return undouble(t.substring(0, t.length() - 2));
         if (t.endsWith("es") && t.length() > 3) return t.substring(0, t.length() - 2);
         if (t.endsWith("s") && t.length() > 3) return t.substring(0, t.length() - 1);
         return t;
+    }
+
+    /** running -> runn -> run; stopped -> stopp -> stop. */
+    private String undouble(String stem) {
+        int n = stem.length();
+        if (n >= 2 && stem.charAt(n - 1) == stem.charAt(n - 2)
+                && "bcdfgklmnprstz".indexOf(stem.charAt(n - 1)) >= 0) {
+            return stem.substring(0, n - 1);
+        }
+        return stem;
     }
 }

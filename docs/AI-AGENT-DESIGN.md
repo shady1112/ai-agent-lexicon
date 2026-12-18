@@ -1,6 +1,6 @@
 # Lexicon Agent 企业级 AI 词典 Agent 设计文档
 
-> 版本：v0.1（骨架阶段） · 技术栈：Java 21 + Spring Boot 3.3 · 数据库：PostgreSQL 16 + pgvector
+> 版本：v0.2（P1 可运行版：种子词典 + 真实检索 + DeepSeek 默认接入） · 技术栈：Java 21 + Spring Boot 3.3 · 数据库：PostgreSQL 16 + pgvector
 > 定位：以词典为知识上下文的智能词典 Agent——查词、解释、造句、词形/词源/搭配/近反义词分析。
 > 原则：**先检索、后生成**。所有回答必须有词典证据支撑并可引用来源，模型不凭记忆编造释义。
 
@@ -621,3 +621,21 @@ curl localhost:8080/actuator/health
 推荐顺序：先用智谱免费 Flash 跑通联调（零成本），质量/并发不够再切
 百炼免费额度或 DeepSeek 预充值。账号须由使用人本人注册，key 通过安全
 通道交付，禁止发在聊天或提交到仓库。
+
+实测记录（2026-12-18，智谱 `glm-4.7-flash` 真实调用）：key 有效、接口
+返回 200。该模型默认带思考过程，`max_tokens` 设太小时额度全被思考占
+用、正文为空。因此适配器默认 `LLM_MAX_TOKENS=2048`（含思考额度，可
+调，上限钳制 8192），且正文为空时抛带 `finish_reason` 与调参提示的
+异常，不再静默返回空答案。免费模型第二次调用即遇 429 限流（访问量
+过大）：熔断+重试只能吸收瞬时限流，持续限流需付费档或第二供应商
+兜底，生产环境不要把免费档当唯一通道。
+
+---
+
+## 20. P1 可运行版落地记录（2026-12-18）
+
+- **种子数据**：`data/seed/seed-entries.jsonl` 62 条项目自著示例词条（MIT，含音标/中英释义/例句/近反义/搭配/词形），Flyway `V3__seed_entries.sql` 自动入库；`scripts/etl/generate_seed_migration.py` 可复现生成迁移。无数据库时 `LEXICON_DATA_MODE=seed` + `SPRING_FLYWAY_ENABLED=false` 走内存种子仓储，零基础设施可演示。
+- **全量导入路径**：`scripts/etl/ecdict_import.py` 下载并规范化 ECDICT（MIT，约 77 万行，含 exchange 词形字段），`scripts/etl/load_jsonl.py` 生成幂等 SQL 并记录 `import_job`；Wiktextract 路径保留。每条记录保留 source/licence，牛津内容不内置。
+- **检索与护栏**：精确查词 → 词形还原（word_form 表/种子词形 + 规则分词器，running→run）→ 全文/关键词检索；回答引用证据与来源。无命中时直接回答「未收录」且不调用 LLM，杜绝编造义项并节省成本。
+- **LLM 接入**：默认 DeepSeek（`https://api.deepseek.com`，`deepseek-flash`，2026-12-18 联调约 1.5 秒返回），智谱 GLM 免费 Flash 作备选（曾 429 限流）。密钥只走 `LLM_API_KEY` 环境变量；`LLM_MAX_TOKENS` 默认 2048 覆盖思考 token；适配器内实现超时、429/5xx 指数退避重试（尊重 Retry-After）——注意该 Bean 以 `new` 方式创建，注解式重试不会生效，故重试逻辑写在适配器内部。
+- **下一步**：全量 ECDICT 导入后的检索质量评测、Embedding 向量化与 pgvector 混合检索、SSE 流式输出、会话记忆落库。

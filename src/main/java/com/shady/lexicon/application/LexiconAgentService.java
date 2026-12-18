@@ -39,21 +39,40 @@ public class LexiconAgentService {
 
     public AgentReply chat(String message) {
         Intent intent = router.route(message);
-        List<DictionaryEntry> evidence = retrieve(message);
+        Retrieval retrieval = retrieve(message);
+        List<DictionaryEntry> evidence = retrieval.evidence();
+        if (evidence.isEmpty()) {
+            // Grounding guardrail: never let the model invent a definition
+            // for a word the dictionary does not contain. Short-circuit
+            // before any LLM call (also saves tokens/cost).
+            return new AgentReply(intent,
+                    "词典中未收录与该问题相关的词条，无法给出有依据的释义。"
+                            + "请确认拼写，或导入更完整的词典数据（ECDICT/Wiktextract）后重试。",
+                    evidence, "none (no evidence)");
+        }
         if (!llm.isConfigured()) {
             return new AgentReply(intent, summarize(intent, evidence), evidence, "offline-stub");
         }
         LlmPort.ChatResult result = llm.chat(List.of(
                 new LlmPort.Message("system", systemPrompt()),
-                new LlmPort.Message("user", userPrompt(intent, message, evidence))));
+                new LlmPort.Message("user", userPrompt(intent, message, retrieval))));
         return new AgentReply(intent, result.content(), evidence, result.model());
     }
 
-    private List<DictionaryEntry> retrieve(String message) {
+    private record Retrieval(List<DictionaryEntry> evidence, List<String> formNotes) {
+    }
+
+    private Retrieval retrieve(String message) {
         List<DictionaryEntry> found = new ArrayList<>();
+        List<String> formNotes = new ArrayList<>();
         for (String token : tokenizer.tokenize(message)) {
             String lemma = repository.resolveLemma(token)
                     .orElseGet(() -> tokenizer.lemmatize(token));
+            if (!lemma.equals(token)) {
+                // Tell the model the inflection was resolved, otherwise a
+                // strictly-grounded model refuses to equate ran with run.
+                formNotes.add(token + " is an inflected form of " + lemma);
+            }
             Optional<DictionaryEntry> entry = repository.findByHeadword(lemma);
             if (entry.isEmpty() && !lemma.equals(token)) {
                 entry = repository.findByHeadword(token);
@@ -68,7 +87,7 @@ public class LexiconAgentService {
         if (found.isEmpty()) {
             found.addAll(repository.keywordSearch(message, 5));
         }
-        return found;
+        return new Retrieval(found, formNotes);
     }
 
     private String systemPrompt() {
@@ -77,13 +96,20 @@ public class LexiconAgentService {
                 Answer ONLY from the dictionary evidence provided. If the evidence
                 does not cover the question, say so explicitly instead of guessing.
                 Cite entries as [headword]. Reply in the user's language.
+                A 'Form resolution' line is dictionary evidence: the inflected
+                form shares the lemma entry's definition, so answer for the
+                form the user asked about using the lemma's senses.
                 """;
     }
 
-    private String userPrompt(Intent intent, String message, List<DictionaryEntry> evidence) {
+    private String userPrompt(Intent intent, String message, Retrieval retrieval) {
+        List<DictionaryEntry> evidence = retrieval.evidence();
         StringBuilder sb = new StringBuilder();
         sb.append("Intent: ").append(intent).append("\nQuestion: ").append(message)
           .append("\n\nDictionary evidence:\n");
+        for (String note : retrieval.formNotes()) {
+            sb.append("Form resolution: ").append(note).append("\n");
+        }
         for (DictionaryEntry e : evidence) {
             sb.append("[").append(e.headword()).append("] source=").append(e.sourceCode()).append("\n");
             for (DictionaryEntry.Sense s : e.senses()) {
@@ -99,11 +125,11 @@ public class LexiconAgentService {
 
     private String summarize(Intent intent, List<DictionaryEntry> evidence) {
         if (evidence.isEmpty()) {
-            return "词典中未检索到相关词条（离线模式，未调用 LLM）。请先导入词典数据，或配置 LLM 后重试。";
+            return "词典中未收录相关词条（离线模式，未调用 LLM）。请先导入词典数据，或配置 LLM 后重试。";
         }
         StringBuilder sb = new StringBuilder();
         for (DictionaryEntry e : evidence) {
-            sb.append(e.headword());
+            sb.append(e.headword()).append(" [source: ").append(e.sourceCode()).append("]");
             if (e.phoneticUk() != null) sb.append(" /").append(e.phoneticUk()).append("/");
             sb.append("\n");
             for (DictionaryEntry.Sense s : e.senses()) {
