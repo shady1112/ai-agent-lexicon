@@ -52,4 +52,16 @@ class OpenAiCompatibleEmbeddingAdapterTest {
         assertEquals(500, OpenAiCompatibleEmbeddingAdapter.backoffMillis(0, null));
         assertEquals(1000, OpenAiCompatibleEmbeddingAdapter.backoffMillis(1, "junk"));
     }
+
+    @Test
+    void zhipuEmptyBalance429IsNotRetried() {
+        // Live-verified 2026-12-18: paid embedding on a zero-balance
+        // account returns 429 code 1113, unlike rate-limit code 1305.
+        String balance = "{\"error\":{\"code\":\"1113\",\"message\":\"insufficient balance\"}}";
+        String rateLimit = "{\"error\":{\"code\":\"1305\",\"message\":\"too many requests\"}}";
+        assertFalse(OpenAiCompatibleEmbeddingAdapter.isRetryable(429, balance));
+        assertTrue(OpenAiCompatibleEmbeddingAdapter.isRetryable(429, rateLimit));
+        assertTrue(OpenAiCompatibleEmbeddingAdapter.isRetryable(503, balance));
+        assertFalse(OpenAiCompatibleEmbeddingAdapter.isRetryable(401, rateLimit));
+    }
 }

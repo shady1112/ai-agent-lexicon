@@ -196,6 +196,15 @@ class EmbedSensesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             es.parse_embedding_response(payload, 2, 1024)
 
+    def test_zhipu_empty_balance_429_not_retryable(self):
+        # Live-verified 2026-12-18: zero-balance embedding -> 429/1113.
+        self.assertFalse(es.is_retryable_error(
+            429, '{"error":{"code":"1113","message":"balance"}}'))
+        self.assertTrue(es.is_retryable_error(
+            429, '{"error":{"code":"1305","message":"rate limit"}}'))
+        self.assertTrue(es.is_retryable_error(503, ""))
+        self.assertFalse(es.is_retryable_error(401, ""))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -150,6 +150,14 @@ def parse_embedding_response(payload, expected_count, dimension):
     return vectors
 
 
+def is_retryable_error(status, body_text):
+    """429/5xx retry, except Zhipu code 1113 (empty balance, live-verified
+    2026-12-18): billing cannot be fixed by retrying, fail fast instead."""
+    if status != 429 and status < 500:
+        return False
+    return '"1113"' not in (body_text or "")
+
+
 class OpenAiEmbedder:
     def __init__(self, base_url, api_key, model, dimension,
                  send_dimensions=True, timeout=60, max_retries=5):
@@ -183,10 +191,11 @@ class OpenAiEmbedder:
                 return parse_embedding_response(payload, len(texts), self.dimension)
             except urllib.error.HTTPError as e:
                 last_error = e
-                if e.code != 429 and e.code < 500:
+                body_text = e.read().decode('utf-8', 'replace')
+                if not is_retryable_error(e.code, body_text):
                     raise RuntimeError(
                         f"embedding provider HTTP {e.code}: "
-                        f"{e.read().decode('utf-8', 'replace')[:300]}") from e
+                        f"{body_text[:300]}") from e
                 retry_after = e.headers.get("Retry-After") if e.headers else None
                 wait = min(float(retry_after), 60.0) if retry_after else min(2 ** attempt, 30)
             except (urllib.error.URLError, TimeoutError) as e:

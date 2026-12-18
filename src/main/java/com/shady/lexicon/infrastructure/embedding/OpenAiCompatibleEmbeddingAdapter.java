@@ -22,7 +22,9 @@ import java.util.Optional;
  * https://open.bigmodel.cn/api/paas/v4 -- supports the `dimensions`
  * parameter (256/512/1024/2048, default 2048), batches of up to 64 texts,
  * ~CNY 0.5 per million tokens (verify in the official console; checked
- * 2026-12-18). The same adapter serves a local model server with no key,
+ * 2026-12-18). Embedding is paid even though GLM Flash chat is free: an
+ * account with no balance gets HTTP 429 code 1113 (verified live
+ * 2026-12-18), which is not retried. The same adapter serves a local model server with no key,
  * e.g. Ollama + bge-m3 (1024 dims) at http://localhost:11434/v1 -- set
  * EMBEDDING_SEND_DIMENSIONS=false there, some local servers reject the
  * parameter. DeepSeek has no embedding endpoint, so this is deliberately
@@ -125,7 +127,7 @@ public class OpenAiCompatibleEmbeddingAdapter implements EmbeddingPort {
                 lastFailure = new IllegalStateException(
                         "Embedding provider returned HTTP " + response.status()
                                 + ": " + abbreviate(response.body()));
-                if (!isRetryableStatus(response.status()) || attempt == maxRetries) {
+                if (!isRetryable(response.status(), response.body()) || attempt == maxRetries) {
                     throw lastFailure;
                 }
                 sleep(backoffMillis(attempt, response.retryAfter()));
@@ -178,6 +180,18 @@ public class OpenAiCompatibleEmbeddingAdapter implements EmbeddingPort {
 
     static boolean isRetryableStatus(int status) {
         return status == 429 || status >= 500;
+    }
+
+    /**
+     * Zhipu reports an empty balance as HTTP 429 with error code 1113
+     * ("insufficient balance or no resource pack", verified live
+     * 2026-12-18). Retrying cannot fix billing, so fail fast and let the
+     * caller degrade to lexical retrieval with the provider message
+     * visible. Genuine rate limits (e.g. code 1305) stay retryable.
+     */
+    static boolean isRetryable(int status, String body) {
+        if (!isRetryableStatus(status)) return false;
+        return body == null || !body.contains("\"1113\"");
     }
 
     static long backoffMillis(int attempt, String retryAfterHeader) {

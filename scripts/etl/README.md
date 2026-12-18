@@ -121,6 +121,9 @@ python3 scripts/etl/embed_senses.py --mode hash --limit 500
 python3 scripts/etl/embed_senses.py --mode openai --dry-run
 python3 scripts/etl/embed_senses.py --mode openai --dry-run --core-only
 # 3. real embeddings: core vocabulary first, then the full corpus.
+#    NOTE: embedding-3 is paid (~CNY 0.5/M tokens) even though GLM Flash
+#    chat is free; zero balance -> HTTP 429 code 1113 (verified
+#    2026-12-18). Top up first (CNY 10 covers core + full).
 #    --rebuild-index drops HNSW during the bulk pass and rebuilds after
 #    (incremental HNSW inserts are the slow path at 866k rows).
 EMBEDDING_API_KEY=... python3 scripts/etl/embed_senses.py --mode openai --core-only

@@ -115,7 +115,11 @@ word still answers 未收录 without calling the LLM.
 Embedding provider: **Zhipu `embedding-3`** by default
 (`https://open.bigmodel.cn/api/paas/v4`, OpenAI-compatible `/embeddings`,
 `dimensions` 256/512/1024/2048, batch <= 64, ~CNY 0.5 per million tokens;
-verify in the official console). 1024 dims is the storage/accuracy
+verify in the official console). Embedding is **paid** even though GLM
+Flash chat is free: the account needs balance/resource pack, otherwise
+the API returns HTTP 429 code `1113` (live-verified 2026-12-18; the
+adapters fail fast on it instead of retrying). A CNY 10 top-up covers
+core + full corpus (~CNY 7 total) with headroom. 1024 dims is the storage/accuracy
 balance and stays under pgvector's 2000-dim HNSW limit (2048 would need
 halfvec). DeepSeek's API has no embedding endpoint (chat models only,
 verified 2026-12-18), so generation and embedding are separate
