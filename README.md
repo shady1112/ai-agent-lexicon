@@ -1,5 +1,7 @@
 # ai-agent-lexicon
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 An enterprise-grade AI dictionary agent (Lexicon Agent) built with
 **Java 21 + Spring Boot 3**. It answers word lookups, explanations, example
 sentences, word forms, etymology, collocations and synonym/antonym questions,
