@@ -19,7 +19,7 @@ import java.util.regex.Pattern;
  * the whole pgvector path (storage, HNSW, RRF fusion, score floor,
  * degradation) with no API key and no cost -- and to give CI a stable
  * vector fixture. Production semantic search needs a real model through
- * OpenAiCompatibleEmbeddingAdapter (Zhipu embedding-3 or a local model).
+ * OpenAiCompatibleEmbeddingAdapter (SiliconFlow bge-m3 or a local model).
  *
  * Known limits, measured 2026-12-18 on 10k stored hash vectors: the
  * vectors are sparse and near-orthogonal, so HNSW approximate recall is

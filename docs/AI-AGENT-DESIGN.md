@@ -570,7 +570,7 @@ curl localhost:8080/actuator/health
 | ADR-005 | 规则路由优先 + LLM 兜底 | 全 LLM Agent 自主规划 | 成本、延迟、可控性优先；复杂问题才上 ReAct |
 | ADR-006 | OpenAI 兼容协议适配 LLM | 绑定单一厂商 SDK | 可切换厂商/私有化，防锁定与涨价风险 |
 | ADR-007 | 义项为检索与向量化单位 | 词条为单位 | 多义词召回精度；代价是数据量与组装逻辑更复杂 |
-| ADR-008 | Embedding 供应商与 1024 维（阶段 2） | DeepSeek 向量化（无此 API）/2048 维 | 智谱 embedding-3 或本地 bge-m3；HNSW 2000 维上限与存储成本决定 1024 |
+| ADR-008 | Embedding 供应商与 1024 维（阶段 2，2026-12-19 修订默认供应商） | DeepSeek 向量化（无此 API）/2048 维 | 默认硅基流动 BAAI/bge-m3（免费档、原生 1024、不发 dimensions），智谱 embedding-3/本地 bge-m3 备选；HNSW 2000 维上限与存储成本决定 1024 |
 
 ---
 
@@ -659,7 +659,7 @@ curl localhost:8080/actuator/health
 - **全量向量化脚本** `scripts/etl/embed_senses.py`（标准库 + psql，与阶段 1 同风格）：sense-id 游标分批（默认 2000/批、API 32 条/请求）、COPY staging UPSERT、content_hash 跳过实现幂等/断点续传（中断或词典重导入后只嵌缺失/变更义项）、`--core-only` 核心词表优先、`--rebuild-index` 批量期摘 HNSW 后重建、`--dry-run` 只扫描估算不写库不调 API、哈希模式与 Java 侧同规格（跨语言夹具测试锁定）。向量数据绝不入 Git、绝不进 Flyway。
 - **成本实测估算**（本地全量库 dry-run 扫描 866,572 义项，token 启发式英文词×1.3+中文字符×0.7，±30%）：全量约 12.46M tokens，embedding-3 刊例价约 **¥6.2**；核心词表 66,952 义项约 1.60M tokens、约 **¥0.8**。真约束是请求数（32/请求约 2.7 万次，耗时取决于供应商限流）与存储：实测 1 万条向量 HNSW 索引 78MB，稠密向量外推全量约 3.5GB 表 + 6.8GB 索引、核心词表约 0.8GB——故核心优先、按召回评测扩量。
 - **本地验证（真实 PG，非模拟）**：临时 PostgreSQL 16 + pgvector 全量库应用 V5；dry-run 全量/核心估算如上；哈希向量写入 1 万条（COPY 路径后 2000 条强制重嵌 6.4 秒、8000 条新增+索引重建 19.6 秒）、重跑全部跳过（幂等）；精确扫描「意外发现美好事物」最近邻为 seed serendipity（余弦 0.565），HNSW 索引扫描走 `idx_sense_embedding_hnsw` 约 8ms。**重要边界**：稀疏哈希向量上 HNSW 近似召回差（ef_search=200 仍漏检精确第一名）、生造词伪余弦可达约 0.33，再次证明哈希仅演示管线；CI `etl` job 因此以精确扫描断言向量正确性（种子+样例 184 义项双跑、第二跑零嵌入、最近邻 serendipity >0.5），不测 ANN 召回。Java 侧无本地 JDK/Maven，靠 CI `build` job 单测（RRF 融合、分数地板、降级、开关、哈希夹具、适配器解析、lemma 优先）。真实供应商 embedding 调用本阶段未执行（无必要消耗额度；适配器以解析/配置单测 + 脚本同协议路径覆盖，首次真实跑批前先 `--dry-run` 再 `--core-only` 小步验证）。
-- **遗留**：真实 embedding-3 向量尚未生成（需 yi 的智谱 key 注入环境后跑 `--core-only` 起步）；分数地板/RRF 权重待评测集校准（描述性查询 recall@k、未知词误报率、HNSW recall@k 对精确扫描）；全量向量存储约 10GB 级，扩量前确认磁盘；阶段 3 SSE 未做（按计划顺序）。
+- **遗留**：真实向量尚未批量生成（2026-12-19 默认供应商已切硅基流动 bge-m3 并探针联调成功，见 ADR-008 修订；注入 key 后跑 `--core-only` 起步，免费档限流下核心词表估算 1–3 小时）；分数地板/RRF 权重待评测集校准（描述性查询 recall@k、未知词误报率、HNSW recall@k 对精确扫描）；全量向量存储约 10GB 级，扩量前确认磁盘；阶段 3 SSE 未做（按计划顺序）。
 
 ## 23. 阶段 3 落地记录：SSE 流式输出（2026-12-18）
 

@@ -21,3 +21,7 @@
 
 ## 后果与权衡
 多一个供应商依赖与密钥（智谱），但与生成侧解耦、可切本地模型零成本离线；向量表与索引成为主要磁盘成本，需按核心→全量节奏扩；分数地板与 RRF 权重是经验值，上线前须用评测集校准（同义词/描述性查询 recall@k、未知词误报率）。
+
+## 修订（2026-12-19）：默认供应商切硅基流动 bge-m3
+
+智谱 embedding-3 实测为付费且账户零余额返回 429/1113（2026-12-18）；yi 注册硅基流动后探针联调成功（2026-12-19：`POST https://api.siliconflow.cn/v1/embeddings`，模型 `BAAI/bge-m3`，不发 `dimensions`，5 条均为 1024 维、49 tokens；余弦 run~jog 0.6813、jog~慢跑 0.6695、run~经营一家公司 0.541、run~banana 0.4931，语义排序合理；首调用 40.5 秒，疑冷启动）。默认配置因此改为硅基流动 bge-m3（免费档、限流）：`EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1`、`EMBEDDING_MODEL=BAAI/bge-m3`、`EMBEDDING_SEND_DIMENSIONS=false`（bge-m3 不支持 `dimensions`，硅基流动仅 Qwen3 系列支持）、超时默认 30→60 秒覆盖冷启动。智谱 embedding-3 保留为备选（需充值、`EMBEDDING_SEND_DIMENSIONS=true`）。1024 维决策不变，bge-m3 原生即 1024。代价：免费档限流使批量向量化耗时以小时计（核心词表约 2,100 请求，估算 1–3 小时，靠幂等续传无人值守跑），且免费政策可能调整；备选路径保留即为对冲。

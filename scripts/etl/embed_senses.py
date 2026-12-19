@@ -16,15 +16,21 @@ Modes:
           The hashing spec is shared byte-for-byte with the Java
           HashEmbeddingClient, so query vectors line up with stored ones.
   openai  Any OpenAI-compatible /embeddings endpoint. Default target is
-          Zhipu embedding-3 (https://open.bigmodel.cn/api/paas/v4,
-          dimensions 256/512/1024/2048, batch <= 64, ~CNY 0.5 per million
-          tokens -- verify in the official console). DeepSeek's API has
-          no embedding endpoint (chat models only, verified 2026-12-18),
-          so the generation and embedding providers are deliberately
-          separate. A local model server works too, e.g. Ollama with
-          bge-m3 (1024 dims): --base-url http://localhost:11434/v1
-          --model bge-m3 --allow-no-key --no-dimensions-param.
-          The API key comes from EMBEDDING_API_KEY only, never argv.
+          SiliconFlow BAAI/bge-m3 (https://api.siliconflow.cn/v1, free
+          tier but rate-limited; native 1024 dims; live-verified
+          2026-12-19). bge-m3 does NOT accept the `dimensions` parameter
+          (SiliconFlow supports it only on Qwen3 models), so it is not
+          sent by default. Alternative: Zhipu embedding-3
+          (--base-url https://open.bigmodel.cn/api/paas/v4
+          --model embedding-3 --send-dimensions; dimensions
+          256/512/1024/2048, batch <= 64, ~CNY 0.5 per million tokens,
+          account needs balance). DeepSeek's API has no embedding
+          endpoint (chat models only, verified 2026-12-18), so the
+          generation and embedding providers are deliberately separate.
+          A local model server works too, e.g. Ollama with bge-m3:
+          --base-url http://localhost:11434/v1 --model bge-m3
+          --allow-no-key. The API key comes from EMBEDDING_API_KEY only,
+          never argv.
 
 Semantics:
   * Batched by sense-id cursor; each batch is one upsert transaction and
@@ -158,9 +164,20 @@ def is_retryable_error(status, body_text):
     return status != 429 or '"1113"' not in (body_text or "")
 
 
+def build_embedding_request(model, texts, dimension, send_dimensions):
+    """Request body for /embeddings. Pure function for tests: the
+    `dimensions` parameter is only included when explicitly enabled --
+    bge-m3 (SiliconFlow/local) rejects it, Zhipu embedding-3 needs it to
+    return 1024 instead of its 2048 default."""
+    body = {"model": model, "input": texts}
+    if send_dimensions:
+        body["dimensions"] = dimension
+    return body
+
+
 class OpenAiEmbedder:
     def __init__(self, base_url, api_key, model, dimension,
-                 send_dimensions=True, timeout=60, max_retries=5):
+                 send_dimensions=False, timeout=60, max_retries=5):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
@@ -171,9 +188,8 @@ class OpenAiEmbedder:
         self.usage_tokens = 0
 
     def embed_batch(self, texts):
-        body = {"model": self.model, "input": texts}
-        if self.send_dimensions:
-            body["dimensions"] = self.dimension
+        body = build_embedding_request(self.model, texts, self.dimension,
+                                       self.send_dimensions)
         raw = json.dumps(body).encode("utf-8")
         last_error = None
         for attempt in range(self.max_retries + 1):
@@ -293,18 +309,27 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=["hash", "openai"], default="hash")
     ap.add_argument("--model", default=None,
-                    help="default: hash-demo-v1 (hash) / embedding-3 (openai)")
+                    help="default: hash-demo-v1 (hash) / BAAI/bge-m3 (openai)")
     ap.add_argument("--dimension", type=int, default=DEFAULT_DIMENSION,
                     help="must match the sense_embedding column (V5: 1024)")
     ap.add_argument("--base-url", default=os.environ.get(
-        "EMBEDDING_BASE_URL", "https://open.bigmodel.cn/api/paas/v4"))
+        "EMBEDDING_BASE_URL", "https://api.siliconflow.cn/v1"))
     ap.add_argument("--allow-no-key", action="store_true",
                     help="local model servers (Ollama) need no API key")
-    ap.add_argument("--no-dimensions-param", action="store_true",
-                    help="do not send `dimensions` (some local servers reject it)")
+    ap.add_argument("--send-dimensions", dest="send_dimensions",
+                    action="store_true", default=False,
+                    help="send the `dimensions` parameter (Zhipu embedding-3 / "
+                         "Qwen3 only; bge-m3 rejects it, hence off by default)")
+    ap.add_argument("--no-dimensions-param", dest="send_dimensions",
+                    action="store_false",
+                    help="do not send `dimensions` (the default; kept for "
+                         "compatibility with earlier runbooks)")
+    ap.add_argument("--timeout", type=float, default=60,
+                    help="per-request timeout seconds (free-tier first call "
+                         "measured 40.5s, likely cold start)")
     ap.add_argument("--batch-size", type=int, default=2000, help="senses per DB batch")
     ap.add_argument("--api-batch-size", type=int, default=32,
-                    help="texts per /embeddings request (Zhipu limit: 64)")
+                    help="texts per /embeddings request (keep small on free tiers)")
     ap.add_argument("--limit", type=int, default=0, help="max senses to process (0 = all)")
     ap.add_argument("--core-only", action="store_true",
                     help="only frequency-ranked entries (core vocabulary first)")
@@ -315,13 +340,14 @@ def main() -> int:
                          "sequential scan while it is absent)")
     ap.add_argument("--dry-run", action="store_true",
                     help="scan + token/cost estimate only; no writes, no API calls")
-    ap.add_argument("--price-per-million", type=float, default=0.5,
+    ap.add_argument("--price-per-million", type=float, default=0.0,
                     help="CNY per million embedding tokens for the estimate "
-                         "(Zhipu embedding-3 list price; verify in console)")
+                         "(default 0: SiliconFlow bge-m3 free tier; Zhipu "
+                         "embedding-3 is ~0.5, verify in console)")
     ap.add_argument("--database-url", default=os.environ.get("DATABASE_URL"))
     args = ap.parse_args()
 
-    model = args.model or (HASH_MODEL if args.mode == "hash" else "embedding-3")
+    model = args.model or (HASH_MODEL if args.mode == "hash" else "BAAI/bge-m3")
     if not _MODEL_RE.match(model):
         ap.error(f"invalid model name: {model!r}")
     if args.mode == "hash" and model != HASH_MODEL:
@@ -336,7 +362,8 @@ def main() -> int:
             ap.error("EMBEDDING_API_KEY is not set (keys come from the "
                      "environment only); use --allow-no-key for local servers")
         embedder = OpenAiEmbedder(args.base_url, api_key, model, args.dimension,
-                                  send_dimensions=not args.no_dimensions_param)
+                                  send_dimensions=args.send_dimensions,
+                                  timeout=args.timeout)
 
     psql = Psql(args.database_url)
     job_id = None

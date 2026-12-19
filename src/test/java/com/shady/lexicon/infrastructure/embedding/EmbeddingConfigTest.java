@@ -12,9 +12,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class EmbeddingConfigTest {
 
     private EmbeddingPort select(boolean enabled, String mode, String key, boolean allowNoKey) {
+        // Mirrors the shipped defaults: SiliconFlow BAAI/bge-m3, no
+        // `dimensions` parameter, 60s timeout (free-tier cold start).
         return EmbeddingConfig.select(enabled, mode,
-                "https://open.bigmodel.cn/api/paas/v4", key, "embedding-3",
-                1024, true, allowNoKey, 30, 2);
+                "https://api.siliconflow.cn/v1", key, "BAAI/bge-m3",
+                1024, false, allowNoKey, 60, 2);
     }
 
     @Test
@@ -37,7 +39,7 @@ class EmbeddingConfigTest {
         assertInstanceOf(OpenAiCompatibleEmbeddingAdapter.class, port);
         assertTrue(port.isAvailable());
         assertTrue(port.isSemantic());
-        assertEquals("embedding-3", port.modelName());
+        assertEquals("BAAI/bge-m3", port.modelName());
         assertEquals(1024, port.dimension());
     }
 

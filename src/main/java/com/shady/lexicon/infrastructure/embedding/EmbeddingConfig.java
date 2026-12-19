@@ -32,13 +32,13 @@ public class EmbeddingConfig {
     public EmbeddingPort embeddingPort(
             @Value("${lexicon.vector.enabled:false}") boolean enabled,
             @Value("${lexicon.embedding.mode:auto}") String mode,
-            @Value("${lexicon.embedding.base-url:https://open.bigmodel.cn/api/paas/v4}") String baseUrl,
+            @Value("${lexicon.embedding.base-url:https://api.siliconflow.cn/v1}") String baseUrl,
             @Value("${lexicon.embedding.api-key:}") String apiKey,
-            @Value("${lexicon.embedding.model:embedding-3}") String model,
+            @Value("${lexicon.embedding.model:BAAI/bge-m3}") String model,
             @Value("${lexicon.embedding.dimension:1024}") int dimension,
-            @Value("${lexicon.embedding.send-dimensions:true}") boolean sendDimensions,
+            @Value("${lexicon.embedding.send-dimensions:false}") boolean sendDimensions,
             @Value("${lexicon.embedding.allow-no-key:false}") boolean allowNoKey,
-            @Value("${lexicon.embedding.timeout-seconds:30}") int timeoutSeconds,
+            @Value("${lexicon.embedding.timeout-seconds:60}") int timeoutSeconds,
             @Value("${lexicon.embedding.max-retries:2}") int maxRetries) {
         EmbeddingPort port = select(enabled, mode, baseUrl, apiKey, model, dimension,
                 sendDimensions, allowNoKey, timeoutSeconds, maxRetries);

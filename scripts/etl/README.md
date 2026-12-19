@@ -121,21 +121,28 @@ python3 scripts/etl/embed_senses.py --mode hash --limit 500
 python3 scripts/etl/embed_senses.py --mode openai --dry-run
 python3 scripts/etl/embed_senses.py --mode openai --dry-run --core-only
 # 3. real embeddings: core vocabulary first, then the full corpus.
-#    NOTE: embedding-3 is paid (~CNY 0.5/M tokens) even though GLM Flash
-#    chat is free; zero balance -> HTTP 429 code 1113 (verified
-#    2026-12-18). Top up first (CNY 10 covers core + full).
+#    Default provider is SiliconFlow BAAI/bge-m3 (free tier, rate
+#    limited; no `dimensions` parameter -- bge-m3 rejects it).
 #    --rebuild-index drops HNSW during the bulk pass and rebuilds after
 #    (incremental HNSW inserts are the slow path at 866k rows).
+#    Zhipu embedding-3 instead (paid ~CNY 0.5/M tokens, needs balance;
+#    zero balance -> HTTP 429 code 1113, verified 2026-12-18):
+#      --base-url https://open.bigmodel.cn/api/paas/v4 \
+#      --model embedding-3 --send-dimensions --price-per-million 0.5
 EMBEDDING_API_KEY=... python3 scripts/etl/embed_senses.py --mode openai --core-only
 EMBEDDING_API_KEY=... python3 scripts/etl/embed_senses.py --mode openai --rebuild-index
 # local model server instead of a provider API (e.g. Ollama + bge-m3):
 python3 scripts/etl/embed_senses.py --mode openai --allow-no-key \
-    --no-dimensions-param --base-url http://localhost:11434/v1 --model bge-m3
+    --base-url http://localhost:11434/v1 --model bge-m3
 ```
 
 Semantics: batched by sense-id cursor (default 2,000/DB batch, 32 texts
-per API request, under Zhipu's 64 limit), COPY-staging upsert per batch,
-429/5xx retry with backoff. **Idempotent/resumable**: senses whose stored
+per API request), COPY-staging upsert per batch, 429/5xx retry with
+backoff (per-request timeout default 60s: the free-tier first call
+measured 40.5s, likely cold start, 2026-12-19). On the SiliconFlow free
+tier expect rate-limit throttling on bulk passes; the pass is resumable,
+so run it unattended and re-run to fill gaps. Lower `--api-batch-size`
+if 429s dominate. **Idempotent/resumable**: senses whose stored
 `content_hash` matches the current text for the same model are skipped,
 so re-running after an interruption or a dictionary re-import only embeds
 what is missing or changed (`--force` overrides). Vectors are keyed by
@@ -144,9 +151,19 @@ app queries exactly one model (`EMBEDDING_MODEL`). Keys come from
 `EMBEDDING_API_KEY` only, never argv, never committed. Bulk vectors are
 never committed to git and never loaded through Flyway.
 
-### Provider check (2026-12-18)
+### Provider check (2026-12-18, default switched 2026-12-19)
 
-- **Zhipu `embedding-3`**: OpenAI-compatible `POST /embeddings` at
+- **SiliconFlow `BAAI/bge-m3`** (default): OpenAI-compatible
+  `POST /embeddings` at `https://api.siliconflow.cn/v1`; free tier
+  (rate-limited, real-name verification required to register), native
+  1024 dims. The `dimensions` parameter is **not** supported for bge-m3
+  (SiliconFlow documents it for Qwen3 models only), so the script and
+  the app omit it by default (`--send-dimensions` /
+  `EMBEDDING_SEND_DIMENSIONS=true` opts in for other providers).
+  Live-verified 2026-12-19: 5 texts -> 200, all 1024 dims, 49 tokens;
+  cosine run~jog 0.68, jog~慢跑 0.67, run~经营一家公司 0.54,
+  run~banana 0.49; first call 40.5s (likely cold start).
+- **Zhipu `embedding-3`** (alternative): OpenAI-compatible `POST /embeddings` at
   `https://open.bigmodel.cn/api/paas/v4`; `dimensions` parameter
   256/512/1024/2048 (default 2048), batch <= 64 texts, list price
   ~CNY 0.5 per million tokens. Verify model/price in the official
@@ -165,13 +182,14 @@ Dry-run scan of all 866,572 senses (866,510 ECDICT + 62 seed), token
 heuristic EN words x1.3 + CJK chars x0.7 (expect +/-30%; provider usage
 is authoritative):
 
-| Scope | Senses | Est. tokens | Est. cost @ CNY 0.5/M |
-|---|---|---|---|
-| Core vocabulary (`--core-only`, frequency-ranked) | 66,952 | ~1.60M | ~CNY 0.8 |
-| Full corpus | 866,572 | ~12.46M | ~CNY 6.2 |
+| Scope | Senses | Est. tokens | SiliconFlow bge-m3 | Zhipu @ CNY 0.5/M |
+|---|---|---|---|---|
+| Core vocabulary (`--core-only`, frequency-ranked) | 66,952 | ~1.60M | CNY 0, ~2,100 requests | ~CNY 0.8 |
+| Full corpus | 866,572 | ~12.46M | CNY 0, ~27k requests | ~CNY 6.2 |
 
-API cost is trivial; the constraints are request count (~27k requests at
-32/request -- wall time depends on provider rate limits) and storage.
+API cost is trivial either way; the constraints are request count and
+rate limits (core pass at an effective 1 request per 2-5s after backoff
+is roughly 1-3 hours wall time on the free tier; resumable) and storage.
 Measured with 10,000 stored vectors: HNSW index 78 MB (~7.8 KB/vector);
 dense provider vectors extrapolate to ~3.5 GB table + ~6.8 GB HNSW at
 full scale, ~0.8 GB core-only. Hash demo vectors are sparse, so their

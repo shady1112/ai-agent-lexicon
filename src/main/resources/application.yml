@@ -71,19 +71,27 @@ lexicon:
     # auto = provider when EMBEDDING_API_KEY set, else lexical-only;
     # hash = offline demo vectors (token overlap, NOT semantics);
     # openai = force provider; disabled = never embed.
-    # Default provider: Zhipu embedding-3 (DeepSeek has no embedding API).
-    # Local model server example: EMBEDDING_BASE_URL=http://localhost:11434/v1
-    # EMBEDDING_MODEL=bge-m3 EMBEDDING_ALLOW_NO_KEY=true
-    # EMBEDDING_SEND_DIMENSIONS=false
+    # Default provider: SiliconFlow BAAI/bge-m3 (free tier, rate-limited;
+    # DeepSeek has no embedding API). bge-m3 does NOT accept the
+    # `dimensions` parameter (SiliconFlow supports it only on Qwen3
+    # models), so EMBEDDING_SEND_DIMENSIONS defaults to false; the model
+    # natively returns 1024 dims. Alternative: Zhipu embedding-3
+    # (EMBEDDING_BASE_URL=https://open.bigmodel.cn/api/paas/v4
+    # EMBEDDING_MODEL=embedding-3 EMBEDDING_SEND_DIMENSIONS=true; paid,
+    # account needs balance). Local: EMBEDDING_BASE_URL=http://localhost:11434/v1
+    # EMBEDDING_MODEL=bge-m3 EMBEDDING_ALLOW_NO_KEY=true.
     mode: ${EMBEDDING_MODE:auto}
-    base-url: ${EMBEDDING_BASE_URL:https://open.bigmodel.cn/api/paas/v4}
+    base-url: ${EMBEDDING_BASE_URL:https://api.siliconflow.cn/v1}
     api-key: ${EMBEDDING_API_KEY:}
-    model: ${EMBEDDING_MODEL:embedding-3}
-    # Must match the sense_embedding column (Flyway V5: vector(1024)).
+    model: ${EMBEDDING_MODEL:BAAI/bge-m3}
+    # Must match the sense_embedding column (Flyway V5: vector(1024));
+    # bge-m3 returns 1024 natively.
     dimension: ${EMBEDDING_DIMENSION:1024}
-    send-dimensions: ${EMBEDDING_SEND_DIMENSIONS:true}
+    send-dimensions: ${EMBEDDING_SEND_DIMENSIONS:false}
     allow-no-key: ${EMBEDDING_ALLOW_NO_KEY:false}
-    timeout-seconds: ${EMBEDDING_TIMEOUT_SECONDS:30}
+    # 60s: free-tier first call measured 40.5s (likely cold start,
+    # live-verified 2026-12-19); 30s would time out on it.
+    timeout-seconds: ${EMBEDDING_TIMEOUT_SECONDS:60}
     max-retries: ${EMBEDDING_MAX_RETRIES:2}
   retrieval:
     top-k: ${LEXICON_RETRIEVAL_TOP_K:5}

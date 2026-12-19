@@ -196,6 +196,16 @@ class EmbedSensesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             es.parse_embedding_response(payload, 2, 1024)
 
+    def test_embedding_request_dimensions_switch(self):
+        # Default (SiliconFlow BAAI/bge-m3): no dimensions parameter --
+        # bge-m3 rejects it (live-verified 2026-12-19, native 1024 dims).
+        body = es.build_embedding_request("BAAI/bge-m3", ["run"], 1024, False)
+        self.assertEqual(body, {"model": "BAAI/bge-m3", "input": ["run"]})
+        # Zhipu embedding-3 path: dimensions explicitly enabled so it
+        # returns 1024 instead of its 2048 default.
+        body = es.build_embedding_request("embedding-3", ["run"], 1024, True)
+        self.assertEqual(body["dimensions"], 1024)
+
     def test_zhipu_empty_balance_429_not_retryable(self):
         # Live-verified 2026-12-18: zero-balance embedding -> 429/1113.
         self.assertFalse(es.is_retryable_error(

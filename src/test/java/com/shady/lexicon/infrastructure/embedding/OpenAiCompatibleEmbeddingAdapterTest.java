@@ -13,19 +13,30 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class OpenAiCompatibleEmbeddingAdapterTest {
 
     private OpenAiCompatibleEmbeddingAdapter adapter(boolean sendDimensions) {
+        // Default provider shape: SiliconFlow BAAI/bge-m3 (no dimensions
+        // parameter); sendDimensions=true is the Zhipu embedding-3 path.
         return new OpenAiCompatibleEmbeddingAdapter(
-                "https://open.bigmodel.cn/api/paas/v4/", "sk-test", "embedding-3",
-                2, sendDimensions, 30, 2);
+                "https://api.siliconflow.cn/v1/", "sk-test", "BAAI/bge-m3",
+                2, sendDimensions, 60, 2);
     }
 
     @Test
     void requestBodyCarriesModelInputDimensions() {
+        // Zhipu path: dimensions explicitly enabled.
         Map<String, Object> body = adapter(true).requestBody(List.of("run", "bank"));
-        assertEquals("embedding-3", body.get("model"));
+        assertEquals("BAAI/bge-m3", body.get("model"));
         assertEquals(List.of("run", "bank"), body.get("input"));
         assertEquals(2, body.get("dimensions"));
-        assertFalse(adapter(false).requestBody(List.of("run")).containsKey("dimensions"),
-                "local servers may reject the dimensions parameter");
+    }
+
+    @Test
+    void defaultBgeM3PathOmitsDimensions() {
+        // bge-m3 rejects `dimensions` (SiliconFlow supports it only on
+        // Qwen3 models; live-verified 2026-12-19 without it, 1024 dims).
+        Map<String, Object> body = adapter(false).requestBody(List.of("run"));
+        assertEquals("BAAI/bge-m3", body.get("model"));
+        assertFalse(body.containsKey("dimensions"),
+                "bge-m3 must not receive the dimensions parameter");
     }
 
     @Test

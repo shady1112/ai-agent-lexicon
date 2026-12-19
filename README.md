@@ -112,20 +112,29 @@ fails. Vector hits below a cosine floor (default 0.45 provider / 0.50
 hash demo, `LEXICON_VECTOR_MIN_SCORE`) are not evidence, so an unknown
 word still answers 未收录 without calling the LLM.
 
-Embedding provider: **Zhipu `embedding-3`** by default
-(`https://open.bigmodel.cn/api/paas/v4`, OpenAI-compatible `/embeddings`,
-`dimensions` 256/512/1024/2048, batch <= 64, ~CNY 0.5 per million tokens;
-verify in the official console). Embedding is **paid** even though GLM
-Flash chat is free: the account needs balance/resource pack, otherwise
-the API returns HTTP 429 code `1113` (live-verified 2026-12-18; the
-adapters fail fast on it instead of retrying). A CNY 10 top-up covers
-core + full corpus (~CNY 7 total) with headroom. 1024 dims is the storage/accuracy
-balance and stays under pgvector's 2000-dim HNSW limit (2048 would need
-halfvec). DeepSeek's API has no embedding endpoint (chat models only,
-verified 2026-12-18), so generation and embedding are separate
-providers. A local model server works through the same adapter
-(e.g. Ollama + `bge-m3`, 1024 dims, `EMBEDDING_ALLOW_NO_KEY=true`,
-`EMBEDDING_SEND_DIMENSIONS=false`). Keys only via `EMBEDDING_API_KEY`.
+Embedding provider: **SiliconFlow `BAAI/bge-m3`** by default
+(`https://api.siliconflow.cn/v1`, OpenAI-compatible `/embeddings`, free
+tier but rate-limited, native 1024 dims; live-verified 2026-12-19 --
+run~jog 0.68 > run~banana 0.49, jog~慢跑 0.67). bge-m3 does **not**
+accept the `dimensions` parameter (SiliconFlow supports it only on
+Qwen3 models), so `EMBEDDING_SEND_DIMENSIONS=false` is the default.
+Free-tier latency: the first call measured 40.5s (likely cold start),
+hence the 60s default `EMBEDDING_TIMEOUT_SECONDS`; sustained rate
+limits (429) are absorbed by backoff retries, but a bulk pass should
+expect throttling -- see the runbook for batch sizing. Alternative:
+**Zhipu `embedding-3`** (`EMBEDDING_BASE_URL=https://open.bigmodel.cn/api/paas/v4`,
+`EMBEDDING_MODEL=embedding-3`, `EMBEDDING_SEND_DIMENSIONS=true`;
+`dimensions` 256/512/1024/2048, batch <= 64, ~CNY 0.5 per million
+tokens, verify in the official console). Zhipu embedding is **paid**
+even though GLM Flash chat is free: the account needs balance/resource
+pack, otherwise the API returns HTTP 429 code `1113` (live-verified
+2026-12-18; the adapters fail fast on it instead of retrying). 1024 dims
+is the storage/accuracy balance and stays under pgvector's 2000-dim
+HNSW limit (2048 would need halfvec). DeepSeek's API has no embedding
+endpoint (chat models only, verified 2026-12-18), so generation and
+embedding are separate providers. A local model server works through
+the same adapter (e.g. Ollama + `bge-m3`, 1024 dims,
+`EMBEDDING_ALLOW_NO_KEY=true`). Keys only via `EMBEDDING_API_KEY`.
 
 Offline demo without any key (hash vectors = token overlap, **not**
 semantics; they only exercise the pgvector/RRF plumbing):
@@ -148,9 +157,13 @@ LEXICON_VECTOR_ENABLED=true EMBEDDING_API_KEY=... mvn spring-boot:run
 ```
 
 Measured on the full ECDICT set (866,510 senses): ~12.5M embedding
-tokens (heuristic estimate, +/-30%), i.e. **~CNY 6.2** at embedding-3
-list price for the whole corpus, ~CNY 0.8 for the 66,952 core-vocabulary
-senses. Storage is the real cost: dense 1024-dim vectors extrapolate to
+tokens (heuristic estimate, +/-30%). At SiliconFlow's free tier the
+core pass (66,952 senses, ~1.6M tokens, ~2,100 requests at 32/request)
+costs **CNY 0** but is rate-limit bound: at an effective 1 request per
+2-5s after backoff, expect roughly **1-3 hours** wall time (resumable,
+so it can run unattended); the full corpus is ~27k requests and
+proportionally longer. On Zhipu embedding-3 list price the same passes
+are ~CNY 0.8 (core) / ~CNY 6.2 (full). Storage is the real cost: dense 1024-dim vectors extrapolate to
 ~3.5 GB table + ~6.8 GB HNSW at full scale (~0.8 GB core-only), so embed
 core-first and expand if recall data justifies it.
 

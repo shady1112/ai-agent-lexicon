@@ -18,17 +18,21 @@ import java.util.Optional;
 /**
  * OpenAI-compatible /embeddings adapter (stage 2).
  *
- * Default provider: Zhipu embedding-3 at
- * https://open.bigmodel.cn/api/paas/v4 -- supports the `dimensions`
- * parameter (256/512/1024/2048, default 2048), batches of up to 64 texts,
- * ~CNY 0.5 per million tokens (verify in the official console; checked
- * 2026-12-18). Embedding is paid even though GLM Flash chat is free: an
- * account with no balance gets HTTP 429 code 1113 (verified live
- * 2026-12-18), which is not retried. The same adapter serves a local model server with no key,
- * e.g. Ollama + bge-m3 (1024 dims) at http://localhost:11434/v1 -- set
- * EMBEDDING_SEND_DIMENSIONS=false there, some local servers reject the
- * parameter. DeepSeek has no embedding endpoint, so this is deliberately
- * a separate provider from the chat LLM.
+ * Default provider: SiliconFlow BAAI/bge-m3 at
+ * https://api.siliconflow.cn/v1 (free tier, rate-limited; live-verified
+ * 2026-12-19: 1024 dims, sane cross-lingual cosine ordering, first call
+ * 40.5s -- likely cold start, hence the 60s default timeout). bge-m3
+ * does NOT accept the `dimensions` parameter (SiliconFlow supports it
+ * only on Qwen3 models), so EMBEDDING_SEND_DIMENSIONS defaults to false.
+ * Alternative: Zhipu embedding-3 at https://open.bigmodel.cn/api/paas/v4
+ * supports `dimensions` (256/512/1024/2048, default 2048), batches of up
+ * to 64 texts, ~CNY 0.5 per million tokens; embedding there is paid even
+ * though GLM Flash chat is free -- a zero-balance account gets HTTP 429
+ * code 1113 (verified live 2026-12-18), which is not retried; enable it
+ * with EMBEDDING_SEND_DIMENSIONS=true. The same adapter also serves a
+ * local model server with no key, e.g. Ollama + bge-m3 (1024 dims) at
+ * http://localhost:11434/v1. DeepSeek has no embedding endpoint, so this
+ * is deliberately a separate provider from the chat LLM.
  *
  * Dimension is validated on every response: a mismatch against the
  * sense_embedding column would otherwise surface as a database error at
@@ -38,7 +42,7 @@ import java.util.Optional;
  */
 public class OpenAiCompatibleEmbeddingAdapter implements EmbeddingPort {
 
-    /** Provider batch ceiling (Zhipu: 64); stay comfortably under it. */
+    /** Batch ceiling per request; stay comfortably under provider limits. */
     static final int MAX_BATCH = 32;
 
     private final String baseUrl;
@@ -58,7 +62,7 @@ public class OpenAiCompatibleEmbeddingAdapter implements EmbeddingPort {
         this.model = model == null ? "" : model;
         this.dimension = dimension <= 0 ? 1024 : dimension;
         this.sendDimensions = sendDimensions;
-        this.timeoutSeconds = timeoutSeconds <= 0 ? 30 : timeoutSeconds;
+        this.timeoutSeconds = timeoutSeconds <= 0 ? 60 : timeoutSeconds;
         this.maxRetries = Math.max(0, Math.min(maxRetries, 5));
     }
 
